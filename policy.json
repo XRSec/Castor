@@ -1,0 +1,265 @@
+{
+  "version": 1,
+  "defaultDecision": "ask",
+  "rules": [
+    {
+      "id": "deny-drop",
+      "decision": "deny",
+      "serverPattern": "*",
+      "toolPattern": "*drop*",
+      "description": "Deny destructive drop operations"
+    },
+    {
+      "id": "ask-delete",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "*delete*",
+      "description": "Require human approval for delete operations"
+    },
+    {
+      "id": "ask-remove",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "*remove*",
+      "description": "Require human approval for remove operations"
+    },
+    {
+      "id": "ask-rm-exact",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "rm",
+      "description": "Require human approval for rm tool"
+    },
+    {
+      "id": "ask-rm-prefix",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "rm_*",
+      "description": "Require human approval for rm_* tools"
+    },
+    {
+      "id": "ask-rm-suffix",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "*_rm",
+      "description": "Require human approval for *_rm tools"
+    },
+    {
+      "id": "ask-rm-mid",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "*_rm_*",
+      "description": "Require human approval for *_rm_* tools"
+    },
+    {
+      "id": "ask-rm-dash-prefix",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "rm-*",
+      "description": "Require human approval for rm-* tools"
+    },
+    {
+      "id": "ask-rm-dash-suffix",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "*-rm",
+      "description": "Require human approval for *-rm tools"
+    },
+    {
+      "id": "ask-write",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "*write*",
+      "description": "Require human approval for write operations"
+    },
+    {
+      "id": "ask-edit",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "*edit*",
+      "description": "Require human approval for edit operations"
+    },
+    {
+      "id": "ask-exec",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "*exec*",
+      "description": "Require human approval for exec operations"
+    },
+    {
+      "id": "ask-shell",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "*shell*",
+      "description": "Require human approval for shell operations"
+    },
+    {
+      "id": "ask-bash",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "*bash*",
+      "description": "Require human approval for bash operations"
+    },
+    {
+      "id": "ask-run-exact",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "run",
+      "description": "Require human approval for run tool"
+    },
+    {
+      "id": "ask-run-prefix",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "run_*",
+      "description": "Require human approval for run_* tools"
+    },
+    {
+      "id": "ask-run-suffix",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "*_run",
+      "description": "Require human approval for *_run tools"
+    },
+    {
+      "id": "ask-run-mid",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "*_run_*",
+      "description": "Require human approval for *_run_* tools"
+    },
+    {
+      "id": "ask-run-dash-prefix",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "run-*",
+      "description": "Require human approval for run-* tools"
+    },
+    {
+      "id": "ask-run-dash-suffix",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "*-run",
+      "description": "Require human approval for *-run tools"
+    },
+    {
+      "id": "ask-update",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "*update*",
+      "description": "Require human approval for update operations"
+    },
+    {
+      "id": "ask-create",
+      "decision": "ask",
+      "serverPattern": "*",
+      "toolPattern": "*create*",
+      "description": "Require human approval for create operations"
+    },
+    {
+      "id": "allow-search",
+      "decision": "allow",
+      "serverPattern": "*",
+      "toolPattern": "*search*",
+      "description": "Auto-allow read-only search tools"
+    },
+    {
+      "id": "allow-list",
+      "decision": "allow",
+      "serverPattern": "*",
+      "toolPattern": "*list*",
+      "description": "Auto-allow read-only list tools"
+    },
+    {
+      "id": "allow-get",
+      "decision": "allow",
+      "serverPattern": "*",
+      "toolPattern": "*get*",
+      "description": "Auto-allow read-only get tools"
+    },
+    {
+      "id": "allow-read",
+      "decision": "allow",
+      "serverPattern": "*",
+      "toolPattern": "*read*",
+      "description": "Auto-allow read-only read tools"
+    },
+    {
+      "id": "allow-find",
+      "decision": "allow",
+      "serverPattern": "*",
+      "toolPattern": "*find*",
+      "description": "Auto-allow read-only find tools"
+    },
+    {
+      "id": "allow-query",
+      "decision": "allow",
+      "serverPattern": "*",
+      "toolPattern": "*query*",
+      "description": "Auto-allow read-only query tools"
+    },
+    {
+      "id": "allow-fetch",
+      "decision": "allow",
+      "serverPattern": "*",
+      "toolPattern": "*fetch*",
+      "description": "Auto-allow read-only fetch tools"
+    },
+    {
+      "id": "allow-inspect",
+      "decision": "allow",
+      "serverPattern": "*",
+      "toolPattern": "*inspect*",
+      "description": "Auto-allow read-only inspect tools"
+    },
+    {
+      "id": "allow-dir-exact",
+      "decision": "allow",
+      "serverPattern": "*",
+      "toolPattern": "dir",
+      "description": "Auto-allow read-only dir tool"
+    },
+    {
+      "id": "allow-dir-prefix",
+      "decision": "allow",
+      "serverPattern": "*",
+      "toolPattern": "dir_*",
+      "description": "Auto-allow read-only dir_* tools"
+    },
+    {
+      "id": "allow-dir-suffix",
+      "decision": "allow",
+      "serverPattern": "*",
+      "toolPattern": "*_dir",
+      "description": "Auto-allow read-only *_dir tools"
+    },
+    {
+      "id": "allow-cat-exact",
+      "decision": "allow",
+      "serverPattern": "*",
+      "toolPattern": "cat",
+      "description": "Auto-allow read-only cat tool"
+    },
+    {
+      "id": "allow-cat-prefix",
+      "decision": "allow",
+      "serverPattern": "*",
+      "toolPattern": "cat_*",
+      "description": "Auto-allow read-only cat_* tools"
+    },
+    {
+      "id": "allow-grep",
+      "decision": "allow",
+      "serverPattern": "*",
+      "toolPattern": "*grep*",
+      "description": "Auto-allow read-only grep tools"
+    },
+    {
+      "id": "allow-codemode",
+      "decision": "allow",
+      "serverPattern": "*",
+      "toolPattern": "*codemode*",
+      "description": "Auto-allow codemode tool calls"
+    }
+  ]
+}

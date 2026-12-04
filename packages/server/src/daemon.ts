@@ -1,0 +1,1282 @@
+import { randomUUID } from "node:crypto";
+import { WebSocket, WebSocketServer, type RawData } from "ws";
+import {
+  CastorChatParamsSchema,
+  CastorDebugDumpDomParamsSchema,
+  CastorFindChatsParamsSchema,
+  CastorInspectParamsSchema,
+  ChatIdAssignedPayloadSchema,
+  DaemonEvaluateApprovalParamsSchema,
+  DaemonReportAutoApprovalParamsSchema,
+  HEARTBEAT_INTERVAL_MS,
+  HelloMessageSchema,
+  SessionObservedPayloadSchema,
+  TurnState,
+  TurnStateChangedPayloadSchema,
+  WireMessageSchema,
+  type AutoApprovedToolLog,
+  type CastorChatParams,
+  type CastorChatResult,
+  type CastorDebugDumpDomParams,
+  type CastorDebugDumpDomResult,
+  type CastorFindChatsParams,
+  type CastorFindChatsResult,
+  type CastorInspectParams,
+  type CastorInspectResult,
+  type CastorStatusResult,
+  type ChatIdAssignedPayload,
+  type ClientRole,
+  type EventMessage,
+  type ExtDebugDumpDomResult,
+  type ExtExtractMarkdownResult,
+  type ExtFindChatsResult,
+  type ExtInspectTurnResult,
+  type ExtSendPromptResult,
+  type RpcError,
+  type RpcMethod,
+  type RpcRequest,
+  type RpcResponse,
+  type TurnSnapshot,
+  type TurnState as TurnStateType,
+  type WireMessage,
+} from "@castor/shared";
+import { ChatHistoryStore } from "./chatHistoryStore.js";
+import type { CastorServerConfig } from "./config.js";
+import { KeyedMutex, NEW_CHAT_MUTEX_KEY } from "./mutex.js";
+import type { PolicyEngine } from "./policyEngine.js";
+
+function isPendingChatId(chatId: string): boolean {
+  const trimmed = chatId.trim();
+  return (
+    !trimmed ||
+    trimmed === "pending" ||
+    trimmed.startsWith("pending:") ||
+    trimmed.startsWith("pending-")
+  );
+}
+
+export class DaemonRpcError extends Error {
+  readonly code: string;
+  readonly data?: unknown;
+
+  constructor(code: string, message: string, data?: unknown) {
+    super(message);
+    this.name = "DaemonRpcError";
+    this.code = code;
+    this.data = data;
+  }
+}
+
+interface ClientRecord {
+  socket: WebSocket;
+  role?: ClientRole;
+  clientId?: string;
+  version?: string;
+  lastSeenAt: number;
+}
+
+interface PendingRpc {
+  method: RpcMethod;
+  resolve: (value: unknown) => void;
+  reject: (reason: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface StoredTurn {
+  snapshot: TurnSnapshot;
+  seq: number;
+}
+
+interface TurnWaiter {
+  chatId: string;
+  resolve: (snapshot: TurnSnapshot) => void;
+  reject: (err: Error) => void;
+  onChatIdAssigned?: (payload: ChatIdAssignedPayload) => void;
+}
+
+function isTerminalWaitState(state: TurnStateType): boolean {
+  return (
+    state === TurnState.IDLE ||
+    state === TurnState.NEEDS_HUMAN_APPROVAL ||
+    state === TurnState.ERROR
+  );
+}
+
+function mergeAutoApprovedTools(
+  a: AutoApprovedToolLog[],
+  b: AutoApprovedToolLog[],
+): AutoApprovedToolLog[] {
+  const seen = new Set<string>();
+  const merged: AutoApprovedToolLog[] = [];
+  for (const item of [...a, ...b]) {
+    const key = `${item.timestamp}:${item.serverName}:${item.toolName}:${item.rawText}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+function rawDataToString(data: RawData): string {
+  if (typeof data === "string") {
+    return data;
+  }
+  if (Buffer.isBuffer(data)) {
+    return data.toString("utf8");
+  }
+  if (Array.isArray(data)) {
+    return Buffer.concat(data).toString("utf8");
+  }
+  return Buffer.from(data).toString("utf8");
+}
+
+export class CastorDaemon {
+  private readonly config: CastorServerConfig;
+  private readonly policyEngine: PolicyEngine;
+  private readonly chatHistory: ChatHistoryStore;
+  private readonly mutex = new KeyedMutex();
+  private readonly startedAt = Date.now();
+
+  private wss: WebSocketServer | null = null;
+  private actualPort: number;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+
+  private readonly clients = new Map<WebSocket, ClientRecord>();
+  private extensionSocket: WebSocket | null = null;
+  private extensionMeta: { clientId: string; version: string } | null = null;
+
+  private readonly pendingExtensionRpcs = new Map<string, PendingRpc>();
+  private readonly turns = new Map<string, StoredTurn>();
+  private readonly autoApprovedLogs = new Map<string, AutoApprovedToolLog[]>();
+  private readonly chatIdAliases = new Map<string, string>();
+  private readonly turnWaiters = new Map<string, Set<TurnWaiter>>();
+  private eventSeq = 0;
+
+  constructor(config: CastorServerConfig, policyEngine: PolicyEngine) {
+    this.config = config;
+    this.policyEngine = policyEngine;
+    this.chatHistory = new ChatHistoryStore(config.historyPath);
+    this.actualPort = config.wsPort;
+  }
+
+  getPort(): number {
+    return this.actualPort;
+  }
+
+  getHost(): string {
+    return this.config.wsHost;
+  }
+
+  isExtensionConnected(): boolean {
+    return (
+      this.extensionSocket !== null &&
+      this.extensionSocket.readyState === WebSocket.OPEN
+    );
+  }
+
+  async start(): Promise<void> {
+    if (this.wss) {
+      return;
+    }
+
+    const wss = new WebSocketServer({
+      host: this.config.wsHost,
+      port: this.config.wsPort,
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => {
+        wss.removeListener("listening", onListening);
+        try {
+          wss.close();
+        } catch {
+          // ignore cleanup failure
+        }
+        reject(err);
+      };
+
+      const onListening = () => {
+        wss.removeListener("error", onError);
+        const addr = wss.address();
+        if (addr && typeof addr === "object") {
+          this.actualPort = addr.port;
+        }
+        resolve();
+      };
+
+      wss.once("error", onError);
+      wss.once("listening", onListening);
+    });
+
+    this.wss = wss;
+
+    wss.on("error", (err) => {
+      console.error(`[castor:daemon] WebSocketServer error: ${err.message}`);
+    });
+
+    wss.on("connection", (ws) => {
+      this.handleConnection(ws);
+    });
+
+    this.heartbeatTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [ws] of this.clients) {
+        if (ws.readyState === WebSocket.OPEN) {
+          this.sendWire(ws, { type: "ping", timestamp: now });
+        }
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+    this.heartbeatTimer.unref();
+
+    console.error(
+      `[castor:daemon] Listening on ws://${this.config.wsHost}:${this.actualPort}`,
+    );
+  }
+
+  async stop(): Promise<void> {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+
+    for (const [id, pending] of this.pendingExtensionRpcs) {
+      clearTimeout(pending.timer);
+      pending.reject(
+        new DaemonRpcError("DAEMON_STOPPED", "Daemon is shutting down"),
+      );
+      this.pendingExtensionRpcs.delete(id);
+    }
+
+    for (const [chatId, waiters] of this.turnWaiters) {
+      for (const waiter of waiters) {
+        waiter.reject(
+          new DaemonRpcError("DAEMON_STOPPED", "Daemon is shutting down"),
+        );
+      }
+      this.turnWaiters.delete(chatId);
+    }
+
+    for (const [ws] of this.clients) {
+      try {
+        ws.close(1001, "Daemon shutting down");
+      } catch {
+        // ignore close failure
+      }
+    }
+    this.clients.clear();
+    this.extensionSocket = null;
+    this.extensionMeta = null;
+
+    const wss = this.wss;
+    this.wss = null;
+    if (wss) {
+      await new Promise<void>((resolve) => {
+        wss.close(() => resolve());
+      });
+    }
+  }
+
+  private sendWire(ws: WebSocket, msg: WireMessage): void {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(msg));
+    }
+  }
+
+  private broadcastToClients(msg: EventMessage): void {
+    for (const [ws, record] of this.clients) {
+      if (
+        (record.role === "proxy" || record.role === "cli") &&
+        ws.readyState === WebSocket.OPEN
+      ) {
+        this.sendWire(ws, msg);
+      }
+    }
+  }
+
+  private resolveChatAlias(chatId: string): string {
+    let current = chatId;
+    const visited = new Set<string>();
+    while (this.chatIdAliases.has(current) && !visited.has(current)) {
+      visited.add(current);
+      current = this.chatIdAliases.get(current)!;
+    }
+    return current;
+  }
+
+  private handleConnection(ws: WebSocket): void {
+    const record: ClientRecord = {
+      socket: ws,
+      lastSeenAt: Date.now(),
+    };
+    this.clients.set(ws, record);
+
+    ws.on("message", (data) => {
+      let rawJson: unknown;
+      try {
+        rawJson = JSON.parse(rawDataToString(data));
+      } catch (err) {
+        console.error(
+          `[castor:daemon] Invalid JSON message: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return;
+      }
+
+      const parsed = WireMessageSchema.safeParse(rawJson);
+      if (!parsed.success) {
+        console.error(
+          `[castor:daemon] Invalid wire message: ${parsed.error.message}`,
+        );
+        return;
+      }
+
+      this.handleWireMessage(ws, record, parsed.data);
+    });
+
+    ws.on("close", () => {
+      this.clients.delete(ws);
+      if (ws === this.extensionSocket) {
+        this.extensionSocket = null;
+        this.extensionMeta = null;
+
+        for (const [id, pending] of this.pendingExtensionRpcs) {
+          clearTimeout(pending.timer);
+          pending.reject(
+            new DaemonRpcError(
+              "EXTENSION_DISCONNECTED",
+              "Browser extension disconnected",
+            ),
+          );
+          this.pendingExtensionRpcs.delete(id);
+        }
+
+        this.broadcastToClients({
+          type: "event",
+          event: "extension_status",
+          payload: { connected: false },
+          timestamp: Date.now(),
+        });
+      }
+    });
+
+    ws.on("error", (err) => {
+      console.error(`[castor:daemon] Client socket error: ${err.message}`);
+    });
+  }
+
+  private handleWireMessage(
+    ws: WebSocket,
+    record: ClientRecord,
+    msg: WireMessage,
+  ): void {
+    record.lastSeenAt = Date.now();
+
+    switch (msg.type) {
+      case "hello": {
+        const parsedHello = HelloMessageSchema.parse(msg);
+        record.role = parsedHello.role;
+        record.clientId = parsedHello.clientId;
+        record.version = parsedHello.version;
+
+        if (parsedHello.role === "extension") {
+          if (this.extensionSocket && this.extensionSocket !== ws) {
+            try {
+              this.extensionSocket.close(
+                4000,
+                "Replaced by new extension connection",
+              );
+            } catch {
+              // ignore
+            }
+          }
+          this.extensionSocket = ws;
+          this.extensionMeta = {
+            clientId: parsedHello.clientId,
+            version: parsedHello.version,
+          };
+
+          this.sendWire(ws, {
+            type: "hello_ack",
+            clientId: parsedHello.clientId,
+            serverVersion: this.config.serverVersion,
+            connectedExtension: true,
+            timestamp: Date.now(),
+          });
+
+          this.broadcastToClients({
+            type: "event",
+            event: "extension_status",
+            payload: {
+              connected: true,
+              clientId: parsedHello.clientId,
+              version: parsedHello.version,
+            },
+            timestamp: Date.now(),
+          });
+        } else {
+          this.sendWire(ws, {
+            type: "hello_ack",
+            clientId: parsedHello.clientId,
+            serverVersion: this.config.serverVersion,
+            connectedExtension: this.isExtensionConnected(),
+            timestamp: Date.now(),
+          });
+        }
+        break;
+      }
+
+      case "ping": {
+        this.sendWire(ws, { type: "pong", timestamp: Date.now() });
+        break;
+      }
+
+      case "pong": {
+        break;
+      }
+
+      case "rpc_response": {
+        if (ws !== this.extensionSocket) {
+          return;
+        }
+        const pending = this.pendingExtensionRpcs.get(msg.id);
+        if (!pending) {
+          return;
+        }
+        this.pendingExtensionRpcs.delete(msg.id);
+        clearTimeout(pending.timer);
+        if (msg.ok) {
+          pending.resolve(msg.result);
+        } else {
+          const err = msg.error ?? {
+            code: "EXTENSION_RPC_ERROR",
+            message: `Extension RPC ${pending.method} failed`,
+          };
+          pending.reject(new DaemonRpcError(err.code, err.message, err.data));
+        }
+        break;
+      }
+
+      case "rpc_request": {
+        void this.handleIncomingRpc(ws, record, msg);
+        break;
+      }
+
+      case "event": {
+        if (ws !== this.extensionSocket) {
+          return;
+        }
+        this.handleExtensionEvent(msg);
+        break;
+      }
+    }
+  }
+
+  private async handleIncomingRpc(
+    ws: WebSocket,
+    record: ClientRecord,
+    req: RpcRequest,
+  ): Promise<void> {
+    const sendError = (code: string, message: string, data?: unknown) => {
+      const errObj: RpcError = {
+        code,
+        message,
+        ...(data !== undefined ? { data } : {}),
+      };
+      const res: RpcResponse = {
+        type: "rpc_response",
+        id: req.id,
+        ok: false,
+        error: errObj,
+      };
+      this.sendWire(ws, res);
+    };
+
+    const sendOk = (result: unknown) => {
+      const res: RpcResponse = {
+        type: "rpc_response",
+        id: req.id,
+        ok: true,
+        result,
+      };
+      this.sendWire(ws, res);
+    };
+
+    try {
+      switch (req.method) {
+        case "daemon.evaluateApproval": {
+          if (record.role !== "extension") {
+            sendError(
+              "UNAUTHORIZED",
+              "Only extension clients may call daemon.evaluateApproval",
+            );
+            return;
+          }
+          const params = DaemonEvaluateApprovalParamsSchema.parse(req.params);
+          const evaluation = this.policyEngine.evaluate({
+            serverName: params.serverName,
+            toolName: params.toolName,
+            rawText: params.rawText,
+          });
+          sendOk(evaluation);
+          return;
+        }
+
+        case "daemon.reportAutoApproval": {
+          if (record.role !== "extension") {
+            sendError(
+              "UNAUTHORIZED",
+              "Only extension clients may call daemon.reportAutoApproval",
+            );
+            return;
+          }
+          const params = DaemonReportAutoApprovalParamsSchema.parse(req.params);
+          const canonicalChatId = this.resolveChatAlias(params.chatId);
+          const existingLogs = this.autoApprovedLogs.get(canonicalChatId) ?? [];
+          const mergedLogs = mergeAutoApprovedTools(existingLogs, [params.log]);
+          this.autoApprovedLogs.set(canonicalChatId, mergedLogs);
+
+          const stored = this.turns.get(canonicalChatId);
+          if (stored) {
+            stored.snapshot = {
+              ...stored.snapshot,
+              autoApprovedTools: mergeAutoApprovedTools(
+                stored.snapshot.autoApprovedTools,
+                [params.log],
+              ),
+            };
+          }
+          sendOk({ recorded: true });
+          return;
+        }
+
+        case "castor.chat": {
+          const params = CastorChatParamsSchema.parse(req.params);
+          const result = await this.handleCastorChat(params);
+          sendOk(result);
+          return;
+        }
+
+        case "castor.inspect": {
+          const rawParams =
+            req.params && typeof req.params === "object"
+              ? (req.params as Record<string, unknown>)
+              : {};
+          const base = CastorInspectParamsSchema.parse(rawParams);
+          const waitUntilIdleSec =
+            typeof rawParams.waitUntilIdleSec === "number" &&
+            Number.isFinite(rawParams.waitUntilIdleSec)
+              ? rawParams.waitUntilIdleSec
+              : undefined;
+          const result = await this.handleCastorInspect({
+            ...base,
+            ...(waitUntilIdleSec !== undefined ? { waitUntilIdleSec } : {}),
+          });
+          sendOk(result);
+          return;
+        }
+
+        case "castor.find_chats": {
+          const params = CastorFindChatsParamsSchema.parse(req.params ?? {});
+          const result = await this.handleCastorFindChats(params);
+          sendOk(result);
+          return;
+        }
+
+        case "castor.status": {
+          const result = await this.handleCastorStatus();
+          sendOk(result);
+          return;
+        }
+
+        case "castor.debug_dump_dom": {
+          const params = CastorDebugDumpDomParamsSchema.parse(req.params ?? {});
+          const result = await this.handleCastorDebugDumpDom(params);
+          sendOk(result);
+          return;
+        }
+
+        default: {
+          sendError(
+            "METHOD_NOT_FOUND",
+            `Unsupported RPC method: ${req.method}`,
+          );
+        }
+      }
+    } catch (error) {
+      if (error instanceof DaemonRpcError) {
+        sendError(error.code, error.message, error.data);
+      } else {
+        const message = error instanceof Error ? error.message : String(error);
+        sendError("INTERNAL_ERROR", message);
+      }
+    }
+  }
+
+  private handleExtensionEvent(msg: EventMessage): void {
+    if (msg.event === "turn_state_changed") {
+      const payload = TurnStateChangedPayloadSchema.parse(msg.payload);
+      const canonicalChatId = this.resolveChatAlias(payload.snapshot.chatId);
+      const logs = this.autoApprovedLogs.get(canonicalChatId) ?? [];
+      const mergedSnapshot: TurnSnapshot = {
+        ...payload.snapshot,
+        chatId: canonicalChatId,
+        autoApprovedTools: mergeAutoApprovedTools(
+          logs,
+          payload.snapshot.autoApprovedTools,
+        ),
+      };
+      this.autoApprovedLogs.set(canonicalChatId, mergedSnapshot.autoApprovedTools);
+
+      this.eventSeq += 1;
+      this.turns.set(canonicalChatId, {
+        snapshot: mergedSnapshot,
+        seq: this.eventSeq,
+      });
+
+      this.chatHistory.upsert({
+        chatId: canonicalChatId,
+        title: mergedSnapshot.title,
+        url: mergedSnapshot.url,
+        updatedAt: mergedSnapshot.updatedAt,
+      });
+
+      this.broadcastToClients({
+        type: "event",
+        event: "turn_state_changed",
+        payload: {
+          ...payload,
+          snapshot: mergedSnapshot,
+        },
+        timestamp: msg.timestamp ?? Date.now(),
+      });
+
+      const waiters = this.turnWaiters.get(canonicalChatId);
+      if (waiters && isTerminalWaitState(mergedSnapshot.state)) {
+        for (const waiter of Array.from(waiters)) {
+          waiters.delete(waiter);
+          waiter.resolve(mergedSnapshot);
+        }
+        if (waiters.size === 0) {
+          this.turnWaiters.delete(canonicalChatId);
+        }
+      }
+      return;
+    }
+
+    if (msg.event === "chat_id_assigned") {
+      const payload = ChatIdAssignedPayloadSchema.parse(msg.payload);
+      const { oldChatId, chatId, tabId, url, title } = payload;
+      const now = msg.timestamp ?? Date.now();
+
+      if (oldChatId && oldChatId !== chatId && isPendingChatId(oldChatId)) {
+        this.chatIdAliases.set(oldChatId, chatId);
+
+        const oldLogs = this.autoApprovedLogs.get(oldChatId) ?? [];
+        const existingLogs = this.autoApprovedLogs.get(chatId) ?? [];
+        if (oldLogs.length > 0 || existingLogs.length > 0) {
+          this.autoApprovedLogs.set(
+            chatId,
+            mergeAutoApprovedTools(oldLogs, existingLogs),
+          );
+        }
+        this.autoApprovedLogs.delete(oldChatId);
+
+        const oldTurn = this.turns.get(oldChatId);
+        if (oldTurn) {
+          this.turns.delete(oldChatId);
+          this.turns.set(chatId, {
+            seq: oldTurn.seq,
+            snapshot: {
+              ...oldTurn.snapshot,
+              chatId,
+              tabId,
+              url,
+              ...(title ? { title } : {}),
+              autoApprovedTools:
+                this.autoApprovedLogs.get(chatId) ??
+                oldTurn.snapshot.autoApprovedTools,
+            },
+          });
+        }
+
+        const oldWaiters = this.turnWaiters.get(oldChatId);
+        if (oldWaiters && oldWaiters.size > 0) {
+          let targetWaiters = this.turnWaiters.get(chatId);
+          if (!targetWaiters) {
+            targetWaiters = new Set<TurnWaiter>();
+            this.turnWaiters.set(chatId, targetWaiters);
+          }
+          for (const waiter of oldWaiters) {
+            waiter.chatId = chatId;
+            targetWaiters.add(waiter);
+            waiter.onChatIdAssigned?.(payload);
+          }
+          this.turnWaiters.delete(oldChatId);
+        }
+      }
+
+      this.chatHistory.upsert({
+        chatId,
+        ...(title !== undefined ? { title } : {}),
+        url,
+        updatedAt: now,
+      });
+
+      this.broadcastToClients({
+        type: "event",
+        event: "chat_id_assigned",
+        payload,
+        timestamp: now,
+      });
+      return;
+    }
+
+    if (msg.event === "session_observed") {
+      const payload = SessionObservedPayloadSchema.parse(msg.payload);
+      const canonicalChatId = this.resolveChatAlias(payload.chatId);
+      const now = msg.timestamp ?? Date.now();
+
+      const historyEntry = this.chatHistory.upsert({
+        chatId: canonicalChatId,
+        ...(payload.title !== undefined ? { title: payload.title } : {}),
+        url: payload.url,
+        updatedAt: now,
+      });
+
+      const resolvedTitle = historyEntry?.title ?? payload.title;
+      const existing = this.turns.get(canonicalChatId);
+      const hasWaiters = this.turnWaiters.has(canonicalChatId);
+
+      if (payload.state !== undefined) {
+        if (
+          existing &&
+          (!hasWaiters ||
+            payload.reason === "discovered" ||
+            payload.reason === "reconciled")
+        ) {
+          this.eventSeq += 1;
+          const nextSnapshot: TurnSnapshot = {
+            ...existing.snapshot,
+            tabId: payload.tabId,
+            url: payload.url,
+            ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+            state: payload.state,
+            updatedAt: Math.max(existing.snapshot.updatedAt, now),
+          };
+          if (payload.state === TurnState.IDLE) {
+            delete nextSnapshot.pendingApproval;
+            delete nextSnapshot.error;
+          }
+          this.turns.set(canonicalChatId, {
+            seq: this.eventSeq,
+            snapshot: nextSnapshot,
+          });
+        } else if (!existing && payload.state !== TurnState.IDLE) {
+          this.eventSeq += 1;
+          this.turns.set(canonicalChatId, {
+            seq: this.eventSeq,
+            snapshot: {
+              chatId: canonicalChatId,
+              tabId: payload.tabId,
+              url: payload.url,
+              ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+              state: payload.state,
+              previewText: "",
+              autoApprovedTools:
+                this.autoApprovedLogs.get(canonicalChatId) ?? [],
+              updatedAt: now,
+            },
+          });
+        }
+      } else if (existing && resolvedTitle !== undefined) {
+        existing.snapshot = {
+          ...existing.snapshot,
+          url: payload.url,
+          title: resolvedTitle,
+        };
+      }
+
+      this.broadcastToClients({
+        type: "event",
+        event: "session_observed",
+        payload: {
+          ...payload,
+          chatId: canonicalChatId,
+          ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+        },
+        timestamp: now,
+      });
+      return;
+    }
+
+    this.broadcastToClients(msg);
+  }
+
+  private async sendExtensionRpc<TResult>(
+    method: RpcMethod,
+    params: unknown,
+    timeoutMs = 30000,
+  ): Promise<TResult> {
+    const ext = this.extensionSocket;
+    if (!ext || ext.readyState !== WebSocket.OPEN) {
+      throw new DaemonRpcError(
+        "EXTENSION_NOT_CONNECTED",
+        "Chrome extension is not connected to Castor daemon",
+      );
+    }
+
+    const id = randomUUID();
+    return new Promise<TResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingExtensionRpcs.delete(id);
+        reject(
+          new DaemonRpcError(
+            "EXTENSION_RPC_TIMEOUT",
+            `Extension RPC ${method} timed out after ${timeoutMs}ms`,
+          ),
+        );
+      }, timeoutMs);
+
+      this.pendingExtensionRpcs.set(id, {
+        method,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer,
+      });
+
+      this.sendWire(ext, {
+        type: "rpc_request",
+        id,
+        method,
+        params,
+      });
+    });
+  }
+
+  private waitForTerminalTurn(
+    initialChatId: string,
+    seqAfter: number,
+    timeoutMs: number,
+    onChatIdAssigned?: (payload: ChatIdAssignedPayload) => void,
+  ): Promise<{ snapshot: TurnSnapshot | null; timedOut: boolean }> {
+    const canonical = this.resolveChatAlias(initialChatId);
+    const existing = this.turns.get(canonical);
+    if (
+      existing &&
+      existing.seq > seqAfter &&
+      isTerminalWaitState(existing.snapshot.state)
+    ) {
+      return Promise.resolve({ snapshot: existing.snapshot, timedOut: false });
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const waiter: TurnWaiter = {
+        chatId: canonical,
+        onChatIdAssigned,
+        resolve: (snapshot) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          resolve({ snapshot, timedOut: false });
+        },
+        reject: (err) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        },
+      };
+
+      let set = this.turnWaiters.get(canonical);
+      if (!set) {
+        set = new Set<TurnWaiter>();
+        this.turnWaiters.set(canonical, set);
+      }
+      set.add(waiter);
+
+      const timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        const currentSet = this.turnWaiters.get(waiter.chatId);
+        if (currentSet) {
+          currentSet.delete(waiter);
+          if (currentSet.size === 0) {
+            this.turnWaiters.delete(waiter.chatId);
+          }
+        }
+        resolve({
+          snapshot: this.turns.get(waiter.chatId)?.snapshot ?? null,
+          timedOut: true,
+        });
+      }, timeoutMs);
+    });
+  }
+
+  async handleCastorChat(params: CastorChatParams): Promise<CastorChatResult> {
+    const parsed = CastorChatParamsSchema.parse(params);
+    const initialMutexKey =
+      parsed.chatId && !parsed.newChat ? parsed.chatId : NEW_CHAT_MUTEX_KEY;
+
+    return this.mutex.runExclusive(initialMutexKey, async (lease) => {
+      const timeoutMs =
+        parsed.timeoutMs ?? this.config.defaultWaitTimeoutSec * 1000;
+      const waitForCompletion = parsed.waitForCompletion ?? true;
+      const accountIndex =
+        parsed.accountIndex ?? this.config.defaultAccountIndex;
+
+      const seqBeforeSend = this.eventSeq;
+      const sendRes = await this.sendExtensionRpc<ExtSendPromptResult>(
+        "ext.sendPrompt",
+        {
+          prompt: parsed.prompt,
+          ...(parsed.chatId !== undefined ? { chatId: parsed.chatId } : {}),
+          ...(parsed.newChat !== undefined ? { newChat: parsed.newChat } : {}),
+          ...(accountIndex !== undefined ? { accountIndex } : {}),
+        },
+        Math.min(timeoutMs, 35000),
+      );
+
+      if (!sendRes.accepted) {
+        throw new DaemonRpcError(
+          "PROMPT_REJECTED",
+          "Extension did not accept prompt",
+        );
+      }
+
+      let currentChatId = this.resolveChatAlias(sendRes.chatId);
+      let currentTabId: number | undefined = sendRes.tabId;
+      let currentUrl = sendRes.url;
+
+      if (lease.key() !== currentChatId) {
+        lease.rekey(currentChatId);
+      }
+
+      if (!waitForCompletion) {
+        const cached = this.turns.get(currentChatId)?.snapshot;
+        const logs = this.autoApprovedLogs.get(currentChatId) ?? [];
+        const resolvedUrl = cached?.url ?? currentUrl;
+        const resolvedUpdatedAt = cached?.updatedAt ?? Date.now();
+        const historyEntry = this.chatHistory.upsert({
+          chatId: currentChatId,
+          title: cached?.title,
+          url: resolvedUrl,
+          updatedAt: resolvedUpdatedAt,
+          lastPromptPreview: parsed.prompt.slice(0, 80),
+        });
+        const resolvedTitle = historyEntry?.title ?? cached?.title;
+        return {
+          chatId: currentChatId,
+          tabId: currentTabId,
+          url: resolvedUrl,
+          ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+          state: cached?.state ?? TurnState.STREAMING,
+          previewText: cached?.previewText ?? "",
+          ...(cached?.markdown !== undefined
+            ? { markdown: cached.markdown }
+            : {}),
+          ...(cached?.pendingApproval
+            ? { pendingApproval: cached.pendingApproval }
+            : {}),
+          autoApprovedTools: mergeAutoApprovedTools(
+            logs,
+            cached?.autoApprovedTools ?? [],
+          ),
+          ...(cached?.error ? { error: cached.error } : {}),
+          updatedAt: resolvedUpdatedAt,
+        };
+      }
+
+      const waitOutcome = await this.waitForTerminalTurn(
+        currentChatId,
+        seqBeforeSend,
+        timeoutMs,
+        (assigned) => {
+          currentChatId = assigned.chatId;
+          currentTabId = assigned.tabId;
+          currentUrl = assigned.url;
+          lease.rekey(assigned.chatId);
+        },
+      );
+
+      currentChatId = this.resolveChatAlias(currentChatId);
+      let finalSnapshot = waitOutcome.snapshot;
+
+      if (waitOutcome.timedOut || !finalSnapshot) {
+        try {
+          const inspected = await this.sendExtensionRpc<ExtInspectTurnResult>(
+            "ext.inspectTurn",
+            {
+              chatId: currentChatId,
+              tabId: currentTabId,
+              includeMarkdown: false,
+            },
+            5000,
+          );
+          const logs = this.autoApprovedLogs.get(currentChatId) ?? [];
+          finalSnapshot = {
+            ...inspected,
+            chatId: this.resolveChatAlias(inspected.chatId),
+            autoApprovedTools: mergeAutoApprovedTools(
+              logs,
+              inspected.autoApprovedTools,
+            ),
+          };
+        } catch {
+          // Keep cached/fallback snapshot
+        }
+      }
+
+      if (!finalSnapshot) {
+        const logs = this.autoApprovedLogs.get(currentChatId) ?? [];
+        finalSnapshot = {
+          chatId: currentChatId,
+          tabId: currentTabId,
+          url: currentUrl,
+          state: TurnState.STREAMING,
+          previewText: "",
+          autoApprovedTools: logs,
+          updatedAt: Date.now(),
+        };
+      }
+
+      const logs = this.autoApprovedLogs.get(currentChatId) ?? [];
+      const autoApprovedTools = mergeAutoApprovedTools(
+        logs,
+        finalSnapshot.autoApprovedTools,
+      );
+
+      let markdown = finalSnapshot.markdown;
+      if (finalSnapshot.state === TurnState.IDLE) {
+        try {
+          const extracted =
+            await this.sendExtensionRpc<ExtExtractMarkdownResult>(
+              "ext.extractMarkdown",
+              {
+                chatId: currentChatId,
+                tabId: finalSnapshot.tabId ?? currentTabId,
+              },
+              10000,
+            );
+          if (extracted.markdown.length > 0 || markdown === undefined) {
+            markdown = extracted.markdown;
+          }
+        } catch (err) {
+          console.error(
+            `[castor:daemon] extractMarkdown fallback for ${currentChatId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          if (markdown === undefined && finalSnapshot.previewText.length > 0) {
+            markdown = finalSnapshot.previewText;
+          }
+        }
+      }
+
+      const resolvedUrl = finalSnapshot.url || currentUrl;
+      const historyEntry = this.chatHistory.upsert({
+        chatId: currentChatId,
+        title: finalSnapshot.title,
+        url: resolvedUrl,
+        updatedAt: finalSnapshot.updatedAt,
+        lastPromptPreview: parsed.prompt.slice(0, 80),
+      });
+      const resolvedTitle = historyEntry?.title ?? finalSnapshot.title;
+
+      return {
+        chatId: currentChatId,
+        tabId: finalSnapshot.tabId ?? currentTabId,
+        url: resolvedUrl,
+        ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+        state: finalSnapshot.state,
+        previewText: finalSnapshot.previewText,
+        ...(markdown !== undefined ? { markdown } : {}),
+        ...(finalSnapshot.pendingApproval
+          ? { pendingApproval: finalSnapshot.pendingApproval }
+          : {}),
+        autoApprovedTools,
+        ...(finalSnapshot.error ? { error: finalSnapshot.error } : {}),
+        updatedAt: finalSnapshot.updatedAt,
+      };
+    });
+  }
+
+  async handleCastorInspect(
+    params: CastorInspectParams & { waitUntilIdleSec?: number },
+  ): Promise<CastorInspectResult> {
+    const parsed = CastorInspectParamsSchema.parse(params);
+    const includeMarkdown = parsed.includeMarkdown ?? true;
+    const waitUntilIdleSec = params.waitUntilIdleSec ?? 0;
+
+    if (waitUntilIdleSec > 0 && parsed.chatId) {
+      const canonical = this.resolveChatAlias(parsed.chatId);
+      let current: TurnSnapshot | undefined;
+      try {
+        current = await this.sendExtensionRpc<ExtInspectTurnResult>(
+          "ext.inspectTurn",
+          {
+            chatId: canonical,
+            ...(parsed.tabId !== undefined ? { tabId: parsed.tabId } : {}),
+            includeMarkdown: false,
+          },
+          5000,
+        );
+      } catch {
+        current = this.turns.get(canonical)?.snapshot;
+      }
+
+      if (!current || !isTerminalWaitState(current.state)) {
+        const seqNow = this.eventSeq;
+        await this.waitForTerminalTurn(
+          canonical,
+          seqNow,
+          Math.round(waitUntilIdleSec * 1000),
+        );
+      }
+    }
+
+    const targetChatId = parsed.chatId
+      ? this.resolveChatAlias(parsed.chatId)
+      : undefined;
+
+    const inspected = await this.sendExtensionRpc<ExtInspectTurnResult>(
+      "ext.inspectTurn",
+      {
+        ...(targetChatId !== undefined ? { chatId: targetChatId } : {}),
+        ...(parsed.tabId !== undefined ? { tabId: parsed.tabId } : {}),
+        includeMarkdown,
+      },
+      15000,
+    );
+
+    const canonical = this.resolveChatAlias(inspected.chatId);
+    const logs = this.autoApprovedLogs.get(canonical) ?? [];
+    const merged: TurnSnapshot = {
+      ...inspected,
+      chatId: canonical,
+      autoApprovedTools: mergeAutoApprovedTools(
+        logs,
+        inspected.autoApprovedTools,
+      ),
+    };
+
+    if (
+      merged.state === TurnState.IDLE &&
+      includeMarkdown &&
+      merged.markdown === undefined
+    ) {
+      try {
+        const extracted =
+          await this.sendExtensionRpc<ExtExtractMarkdownResult>(
+            "ext.extractMarkdown",
+            {
+              chatId: canonical,
+              tabId: merged.tabId ?? parsed.tabId,
+            },
+            10000,
+          );
+        merged.markdown = extracted.markdown;
+      } catch {
+        // Ignore if extractMarkdown isn't available
+      }
+    }
+
+    this.eventSeq += 1;
+    this.turns.set(canonical, { snapshot: merged, seq: this.eventSeq });
+    const historyEntry = this.chatHistory.upsert({
+      chatId: canonical,
+      title: merged.title,
+      url: merged.url,
+      updatedAt: merged.updatedAt,
+    });
+    if (historyEntry?.title !== undefined) {
+      merged.title = historyEntry.title;
+    }
+    return merged;
+  }
+
+  async handleCastorFindChats(
+    params: CastorFindChatsParams,
+  ): Promise<CastorFindChatsResult> {
+    const parsed = CastorFindChatsParamsSchema.parse(params);
+    const limit = parsed.limit ?? 20;
+
+    if (!this.isExtensionConnected()) {
+      return {
+        chats: this.chatHistory.find(parsed.query, limit),
+        source: "cache",
+      };
+    }
+
+    try {
+      const result = await this.sendExtensionRpc<ExtFindChatsResult>(
+        "ext.findChats",
+        {
+          ...(parsed.query !== undefined ? { query: parsed.query } : {}),
+          accountIndex:
+            parsed.accountIndex ?? this.config.defaultAccountIndex,
+          ...(parsed.limit !== undefined ? { limit: parsed.limit } : {}),
+        },
+        15000,
+      );
+      if (result.chats.length > 0) {
+        this.chatHistory.upsertMany(
+          result.chats.map((chat) => ({
+            chatId: chat.chatId,
+            title: chat.title,
+            url: chat.url,
+            ...(chat.snippet ? { lastPromptPreview: chat.snippet } : {}),
+          })),
+        );
+      }
+      return result;
+    } catch (err) {
+      if (
+        err instanceof DaemonRpcError &&
+        (err.code === "EXTENSION_NOT_CONNECTED" ||
+          err.code === "EXTENSION_DISCONNECTED")
+      ) {
+        return {
+          chats: this.chatHistory.find(parsed.query, limit),
+          source: "cache",
+        };
+      }
+      throw err;
+    }
+  }
+
+  async handleCastorStatus(): Promise<CastorStatusResult> {
+    return {
+      daemonVersion: this.config.serverVersion,
+      wsHost: this.config.wsHost,
+      wsPort: this.actualPort,
+      extensionConnected: this.isExtensionConnected(),
+      ...(this.extensionMeta?.clientId
+        ? { extensionClientId: this.extensionMeta.clientId }
+        : {}),
+      ...(this.extensionMeta?.version
+        ? { extensionVersion: this.extensionMeta.version }
+        : {}),
+      activeTurns: Array.from(this.turns.values()).map((t) => t.snapshot),
+      recentChats: this.chatHistory.list(),
+      policyVersion: this.policyEngine.getVersion(),
+      uptimeMs: Date.now() - this.startedAt,
+    };
+  }
+
+  async handleCastorDebugDumpDom(
+    params: CastorDebugDumpDomParams,
+  ): Promise<CastorDebugDumpDomResult> {
+    const parsed = CastorDebugDumpDomParamsSchema.parse(params);
+    const timeoutMs = parsed.url ? 25000 : 15000;
+    return this.sendExtensionRpc<ExtDebugDumpDomResult>(
+      "ext.debugDumpDom",
+      parsed,
+      timeoutMs,
+    );
+  }
+}
