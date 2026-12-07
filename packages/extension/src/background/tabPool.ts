@@ -560,6 +560,7 @@ export class GeminiTabPool {
       }
     }
 
+    await this.consolidateDuplicateTabGroups();
     this.notifyOpenChatsIfChanged();
     await this.persistRegistry();
   }
@@ -575,9 +576,12 @@ export class GeminiTabPool {
         return result;
       }
       const groups = await chrome.tabGroups
-        .query({ title: CASTOR_TAB_GROUP_TITLE })
+        .query({})
         .catch(() => [] as chrome.tabGroups.TabGroup[]);
       for (const group of groups) {
+        if ((group.title ?? "").trim() !== CASTOR_TAB_GROUP_TITLE) {
+          continue;
+        }
         const tabs = await chrome.tabs
           .query({ groupId: group.id })
           .catch(() => [] as chrome.tabs.Tab[]);
@@ -1150,11 +1154,25 @@ export class GeminiTabPool {
     }
     await this.ensureNoDiscard(newTabId);
 
-    // Keep the newly opened tab inside the same browser group as the source tab (if any).
-    if (sourceGroupId !== undefined && typeof chrome !== "undefined" && chrome.tabs?.group) {
-      await chrome.tabs
-        .group({ groupId: sourceGroupId, tabIds: [newTabId] })
-        .catch(() => {});
+    // Keep the newly opened tab inside the same browser group as the source tab (if any),
+    // and consolidate any duplicate same-named groups in this window.
+    if (
+      sourceGroupId !== undefined &&
+      typeof chrome !== "undefined" &&
+      chrome.tabs?.group
+    ) {
+      if (sourceWindowId !== undefined) {
+        await this.runInWindowGroupQueue(sourceWindowId, async () => {
+          await chrome.tabs
+            .group({ groupId: sourceGroupId, tabIds: [newTabId] })
+            .catch(() => {});
+          await this.consolidateSameNameGroupsInWindowLocked(sourceWindowId);
+        });
+      } else {
+        await chrome.tabs
+          .group({ groupId: sourceGroupId, tabIds: [newTabId] })
+          .catch(() => {});
+      }
     }
 
     this.notifyOpenChatsIfChanged();
@@ -1779,6 +1797,179 @@ export class GeminiTabPool {
       .catch(() => {});
   }
 
+  private async runInWindowGroupQueue<T>(
+    windowId: number,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    const prev = this.windowGroupQueue.get(windowId) ?? Promise.resolve();
+    const resultPromise = prev.catch(() => {}).then(task);
+    const tail = resultPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.windowGroupQueue.set(windowId, tail);
+    return resultPromise;
+  }
+
+  private async consolidateSameNameGroupsInWindowLocked(
+    windowId: number,
+  ): Promise<number> {
+    if (
+      typeof chrome === "undefined" ||
+      !chrome.tabs?.group ||
+      !chrome.tabs?.query ||
+      !chrome.tabGroups?.query
+    ) {
+      return 0;
+    }
+
+    const windowGroups = await chrome.tabGroups
+      .query({ windowId })
+      .catch(() => [] as chrome.tabGroups.TabGroup[]);
+    if (windowGroups.length < 2) {
+      return 0;
+    }
+
+    const groupsByTitle = new Map<string, chrome.tabGroups.TabGroup[]>();
+    for (const group of windowGroups) {
+      const normalizedTitle = (group.title ?? "").trim();
+      if (!normalizedTitle) {
+        // Never merge untitled user groups.
+        continue;
+      }
+      const list = groupsByTitle.get(normalizedTitle) ?? [];
+      list.push(group);
+      groupsByTitle.set(normalizedTitle, list);
+    }
+
+    const activeTabs = await chrome.tabs
+      .query({ windowId, active: true })
+      .catch(() => [] as chrome.tabs.Tab[]);
+    const activeTab = activeTabs[0];
+
+    let mergedCount = 0;
+
+    for (const [title, sameTitleGroups] of groupsByTitle.entries()) {
+      if (sameTitleGroups.length < 2) {
+        continue;
+      }
+
+      const tabsByGroup = new Map<number, chrome.tabs.Tab[]>();
+      let touchesGeminiTab = title === CASTOR_TAB_GROUP_TITLE;
+
+      for (const group of sameTitleGroups) {
+        const groupTabs = await chrome.tabs
+          .query({ windowId, groupId: group.id })
+          .catch(() => [] as chrome.tabs.Tab[]);
+        tabsByGroup.set(group.id, groupTabs);
+        if (!touchesGeminiTab) {
+          for (const t of groupTabs) {
+            const rawUrl = t.url ?? t.pendingUrl;
+            if (rawUrl && parseGeminiUrl(rawUrl).isGemini) {
+              touchesGeminiTab = true;
+              break;
+            }
+          }
+        }
+      }
+
+      // Only touch Castor Pool groups or duplicate same-named groups that contain Gemini tabs.
+      if (!touchesGeminiTab) {
+        continue;
+      }
+
+      const sorted = [...sameTitleGroups].sort((a, b) => {
+        const aHasActive = activeTab?.groupId === a.id ? 1 : 0;
+        const bHasActive = activeTab?.groupId === b.id ? 1 : 0;
+        if (aHasActive !== bHasActive) {
+          return bHasActive - aHasActive;
+        }
+        const aCount = tabsByGroup.get(a.id)?.length ?? 0;
+        const bCount = tabsByGroup.get(b.id)?.length ?? 0;
+        if (aCount !== bCount) {
+          return bCount - aCount;
+        }
+        return a.id - b.id;
+      });
+
+      const primary = sorted[0]!;
+      const duplicates = sorted.slice(1);
+      const tabIdsToMove: number[] = [];
+      let movedContainsActive = false;
+
+      for (const dup of duplicates) {
+        const dupTabs = tabsByGroup.get(dup.id) ?? [];
+        for (const t of dupTabs) {
+          if (t.id !== undefined && !t.pinned) {
+            tabIdsToMove.push(t.id);
+            if (t.active || t.id === activeTab?.id) {
+              movedContainsActive = true;
+            }
+          }
+        }
+      }
+
+      if (tabIdsToMove.length > 0) {
+        await chrome.tabs
+          .group({
+            groupId: primary.id,
+            tabIds: tabIdsToMove,
+          })
+          .catch(() => {});
+        mergedCount += duplicates.length;
+
+        const primaryContainsActive =
+          activeTab?.groupId === primary.id || movedContainsActive;
+        if (primaryContainsActive && chrome.tabGroups?.update) {
+          await chrome.tabGroups
+            .update(primary.id, { collapsed: false })
+            .catch(() => {});
+        }
+      }
+    }
+
+    return mergedCount;
+  }
+
+  async consolidateDuplicateTabGroups(windowId?: number): Promise<number> {
+    try {
+      if (
+        typeof chrome === "undefined" ||
+        !chrome.tabs?.group ||
+        !chrome.tabs?.query ||
+        !chrome.tabGroups?.query
+      ) {
+        return 0;
+      }
+
+      if (windowId !== undefined) {
+        return await this.runInWindowGroupQueue(windowId, () =>
+          this.consolidateSameNameGroupsInWindowLocked(windowId),
+        );
+      }
+
+      const allGroups = await chrome.tabGroups
+        .query({})
+        .catch(() => [] as chrome.tabGroups.TabGroup[]);
+      const windowIds = new Set<number>();
+      for (const group of allGroups) {
+        if (typeof group.windowId === "number") {
+          windowIds.add(group.windowId);
+        }
+      }
+
+      let totalMerged = 0;
+      for (const wid of windowIds) {
+        totalMerged += await this.runInWindowGroupQueue(wid, () =>
+          this.consolidateSameNameGroupsInWindowLocked(wid),
+        );
+      }
+      return totalMerged;
+    } catch {
+      return 0;
+    }
+  }
+
   async ensureTabInCastorPoolGroup(
     tabId: number,
     knownWindowId?: number,
@@ -1803,100 +1994,116 @@ export class GeminiTabPool {
         windowId = initialTab.windowId;
       }
 
-      const prev = this.windowGroupQueue.get(windowId) ?? Promise.resolve();
-      const next = prev
-        .catch(() => {})
-        .then(async () => {
-          const latestTab = await chrome.tabs.get(tabId).catch(() => null);
+      await this.runInWindowGroupQueue(windowId, async () => {
+        const initialLatestTab = await chrome.tabs.get(tabId).catch(() => null);
+        if (
+          !initialLatestTab ||
+          initialLatestTab.windowId === undefined ||
+          initialLatestTab.pinned ||
+          initialLatestTab.active ||
+          this.tabRecords.get(tabId)?.active
+        ) {
+          return;
+        }
+
+        if (
+          initialLatestTab.url &&
+          !parseGeminiUrl(initialLatestTab.url).isGemini
+        ) {
+          return;
+        }
+
+        const targetWindowId = initialLatestTab.windowId;
+        if (chrome.windows?.get) {
+          const win = await chrome.windows
+            .get(targetWindowId)
+            .catch(() => null);
+          if (win && win.type && win.type !== "normal") {
+            return;
+          }
+        }
+
+        // First consolidate any duplicate same-named groups in this window so we never leave or create duplicates.
+        await this.consolidateSameNameGroupsInWindowLocked(targetWindowId);
+
+        const latestTab = await chrome.tabs.get(tabId).catch(() => null);
+        if (
+          !latestTab ||
+          latestTab.windowId !== targetWindowId ||
+          latestTab.pinned ||
+          latestTab.active ||
+          this.tabRecords.get(tabId)?.active
+        ) {
+          return;
+        }
+
+        const windowGroups = await chrome.tabGroups
+          .query({ windowId: targetWindowId })
+          .catch(() => [] as chrome.tabGroups.TabGroup[]);
+        const castorGroups = windowGroups.filter(
+          (g) => (g.title ?? "").trim() === CASTOR_TAB_GROUP_TITLE,
+        );
+        const castorGroupIds = new Set(castorGroups.map((g) => g.id));
+
+        const activeTabs = await chrome.tabs
+          .query({ windowId: targetWindowId, active: true })
+          .catch(() => [] as chrome.tabs.Tab[]);
+        const activeTab = activeTabs[0];
+        const isThisTabActive =
+          Boolean(latestTab.active) || activeTab?.id === tabId;
+
+        const shouldCollapse =
+          options?.collapse === true ? !isThisTabActive : false;
+
+        const existingGroup =
+          castorGroups.find((g) => activeTab?.groupId === g.id) ??
+          castorGroups[0];
+
+        // Never steal a tab out of a user-created non-Castor browser tab group.
+        if (
+          latestTab.groupId !== undefined &&
+          latestTab.groupId >= 0 &&
+          !castorGroupIds.has(latestTab.groupId)
+        ) {
+          return;
+        }
+
+        if (existingGroup) {
+          if (latestTab.groupId !== existingGroup.id) {
+            await chrome.tabs.group({
+              groupId: existingGroup.id,
+              tabIds: [tabId],
+            });
+          }
+          const groupContainsActive =
+            isThisTabActive || activeTab?.groupId === existingGroup.id;
           if (
-            !latestTab ||
-            latestTab.windowId === undefined ||
-            latestTab.pinned ||
-            latestTab.active ||
-            this.tabRecords.get(tabId)?.active
+            (existingGroup.collapsed || shouldCollapse) &&
+            !groupContainsActive
           ) {
-            return;
-          }
-
-          if (latestTab.url && !parseGeminiUrl(latestTab.url).isGemini) {
-            return;
-          }
-
-          if (chrome.windows?.get) {
-            const win = await chrome.windows
-              .get(latestTab.windowId)
-              .catch(() => null);
-            if (win && win.type && win.type !== "normal") {
-              return;
-            }
-          }
-
-          const groups = await chrome.tabGroups
-            .query({
-              windowId: latestTab.windowId,
-              title: CASTOR_TAB_GROUP_TITLE,
-            })
-            .catch(() => [] as chrome.tabGroups.TabGroup[]);
-
-          const activeTabs = await chrome.tabs
-            .query({ windowId: latestTab.windowId, active: true })
-            .catch(() => [] as chrome.tabs.Tab[]);
-          const activeTab = activeTabs[0];
-          const isThisTabActive =
-            Boolean(latestTab.active) || activeTab?.id === tabId;
-
-          const shouldCollapse =
-            options?.collapse === true ? !isThisTabActive : false;
-
-          const existingGroup = groups[0];
-          // Never steal a tab out of a user-created non-Castor browser tab group.
-          if (
-            latestTab.groupId !== undefined &&
-            latestTab.groupId >= 0 &&
-            latestTab.groupId !== existingGroup?.id
-          ) {
-            return;
-          }
-
-          if (existingGroup) {
-            if (latestTab.groupId !== existingGroup.id) {
-              await chrome.tabs.group({
-                groupId: existingGroup.id,
-                tabIds: [tabId],
-              });
-            }
-            const groupContainsActive =
-              isThisTabActive || activeTab?.groupId === existingGroup.id;
-            if (
-              (existingGroup.collapsed || shouldCollapse) &&
-              !groupContainsActive
-            ) {
-              await chrome.tabGroups
-                .update(existingGroup.id, {
-                  title: CASTOR_TAB_GROUP_TITLE,
-                  collapsed: true,
-                })
-                .catch(() => {});
-            }
-            return;
-          }
-
-          const createdGroupId = await chrome.tabs.group({
-            createProperties: { windowId: latestTab.windowId },
-            tabIds: [tabId],
-          });
-          if (createdGroupId !== undefined) {
             await chrome.tabGroups
-              .update(createdGroupId, {
+              .update(existingGroup.id, {
                 title: CASTOR_TAB_GROUP_TITLE,
-                ...(!isThisTabActive ? { collapsed: true } : {}),
+                collapsed: true,
               })
               .catch(() => {});
           }
-        });
+          return;
+        }
 
-      this.windowGroupQueue.set(windowId, next);
-      await next;
+        const createdGroupId = await chrome.tabs.group({
+          createProperties: { windowId: targetWindowId },
+          tabIds: [tabId],
+        });
+        if (createdGroupId !== undefined) {
+          await chrome.tabGroups
+            .update(createdGroupId, {
+              title: CASTOR_TAB_GROUP_TITLE,
+              ...(!isThisTabActive ? { collapsed: true } : {}),
+            })
+            .catch(() => {});
+        }
+      });
     } catch {
       // Defensive: tabGroups may be unavailable in tests or restricted contexts.
     }

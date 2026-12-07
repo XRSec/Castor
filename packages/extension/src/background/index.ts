@@ -991,6 +991,7 @@ function setupTabGcAndSentinel(): void {
     if (alarm.name === TAB_GC_ALARM_NAME) {
       void tabPool.runIdleTtlGc();
       void tabPool.enforcePoolCapacity();
+      void tabPool.consolidateDuplicateTabGroups();
       void runCrossDeviceSentinel("alarm");
     }
   });

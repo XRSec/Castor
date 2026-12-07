@@ -253,10 +253,23 @@ function installMockChrome() {
             collapsed: false,
           });
         }
+        const touchedOldGroups = new Set<number>();
         for (const tid of tabIdList) {
           const tab = tabs.get(tid);
           if (tab) {
+            if (tab.groupId >= 0 && tab.groupId !== groupId) {
+              touchedOldGroups.add(tab.groupId);
+            }
             tab.groupId = groupId;
+          }
+        }
+        // Mirror Chromium behavior: delete tab groups once all tabs have left them.
+        for (const oldGid of touchedOldGroups) {
+          const stillHasTabs = Array.from(tabs.values()).some(
+            (t) => t.groupId === oldGid,
+          );
+          if (!stillHasTabs) {
+            groups.delete(oldGid);
           }
         }
         return groupId;
@@ -1200,6 +1213,143 @@ async function testMidTurnAutoRespawn(): Promise<void> {
   );
 }
 
+async function testDuplicateSameNameTabGroupConsolidation(): Promise<void> {
+  const env = installMockChrome();
+  const baseHost = ["https://", "gemini.google.com/app"].join("");
+  const otherHost = ["https://", "example.com"].join("");
+
+  // Window 1: 3 duplicate "Castor Pool" groups (group 10 has 1 tab, group 11 has active tab, group 12 has 2 tabs)
+  env.groups.set(10, {
+    id: 10,
+    windowId: 1,
+    title: CASTOR_TAB_GROUP_TITLE,
+    collapsed: true,
+  });
+  env.groups.set(11, {
+    id: 11,
+    windowId: 1,
+    title: CASTOR_TAB_GROUP_TITLE,
+    collapsed: true,
+  });
+  env.groups.set(12, {
+    id: 12,
+    windowId: 1,
+    title: ` ${CASTOR_TAB_GROUP_TITLE} `,
+    collapsed: true,
+  });
+  env.seedTab({ id: 1, windowId: 1, url: `${baseHost}/cp-1`, active: false, groupId: 10 });
+  env.seedTab({ id: 2, windowId: 1, url: `${baseHost}/cp-2`, active: true, groupId: 11 });
+  env.seedTab({ id: 3, windowId: 1, url: `${baseHost}/cp-3`, active: false, groupId: 12 });
+  env.seedTab({ id: 4, windowId: 1, url: `${baseHost}/cp-4`, active: false, groupId: 12 });
+
+  // Window 1: 2 duplicate user-named "Gemini" groups containing Gemini tabs -> should merge into 1
+  env.groups.set(20, { id: 20, windowId: 1, title: "Gemini", collapsed: false });
+  env.groups.set(21, { id: 21, windowId: 1, title: "Gemini", collapsed: false });
+  env.seedTab({ id: 5, windowId: 1, url: `${baseHost}/u-1`, active: false, groupId: 20 });
+  env.seedTab({ id: 6, windowId: 1, url: `${baseHost}/u-2`, active: false, groupId: 21 });
+
+  // Window 1: 2 untitled groups -> must NOT merge
+  env.groups.set(30, { id: 30, windowId: 1, title: "", collapsed: false });
+  env.groups.set(31, { id: 31, windowId: 1, title: "", collapsed: false });
+  env.seedTab({ id: 7, windowId: 1, url: `${baseHost}/un-1`, active: false, groupId: 30 });
+  env.seedTab({ id: 8, windowId: 1, url: `${baseHost}/un-2`, active: false, groupId: 31 });
+
+  // Window 1: 2 non-Gemini "Work" groups -> must NOT merge
+  env.groups.set(40, { id: 40, windowId: 1, title: "Work", collapsed: false });
+  env.groups.set(41, { id: 41, windowId: 1, title: "Work", collapsed: false });
+  env.seedTab({ id: 9, windowId: 1, url: `${otherHost}/a`, active: false, groupId: 40 });
+  env.seedTab({ id: 10, windowId: 1, url: `${otherHost}/b`, active: false, groupId: 41 });
+
+  // Window 2: another "Castor Pool" group -> must stay separate in Window 2 (no cross-window yank)
+  env.groups.set(50, {
+    id: 50,
+    windowId: 2,
+    title: CASTOR_TAB_GROUP_TITLE,
+    collapsed: true,
+  });
+  env.seedTab({ id: 11, windowId: 2, url: `${baseHost}/w2-1`, active: false, groupId: 50 });
+
+  const pool = new GeminiTabPool({
+    onChatIdAssigned: () => {},
+    sleep: async () => {},
+  });
+  await pool.init();
+  await flushMicrotasks();
+
+  // Only ONE Castor Pool group should remain in Window 1 (group 11 won because it holds active tab 2)
+  const w1CastorGroups = Array.from(env.groups.values()).filter(
+    (g) => g.windowId === 1 && g.title.trim() === CASTOR_TAB_GROUP_TITLE,
+  );
+  assertEqual(
+    w1CastorGroups.length,
+    1,
+    "Window 1 duplicate Castor Pool groups merged into a single group",
+  );
+  assertEqual(
+    w1CastorGroups[0]!.id,
+    11,
+    "primary Castor Pool group prefers the group containing the active tab",
+  );
+  assertEqual(
+    w1CastorGroups[0]!.collapsed,
+    false,
+    "primary group stays expanded when it contains the active tab",
+  );
+  for (const tid of [1, 2, 3, 4]) {
+    assertEqual(
+      env.tabs.get(tid)?.groupId,
+      11,
+      `tab ${tid} consolidated into single Castor Pool group 11`,
+    );
+  }
+
+  // Only ONE "Gemini" group should remain in Window 1
+  const w1GeminiGroups = Array.from(env.groups.values()).filter(
+    (g) => g.windowId === 1 && g.title.trim() === "Gemini",
+  );
+  assertEqual(
+    w1GeminiGroups.length,
+    1,
+    "Window 1 duplicate Gemini groups merged into a single group",
+  );
+  assertEqual(env.tabs.get(5)?.groupId, w1GeminiGroups[0]!.id, "tab 5 in merged Gemini group");
+  assertEqual(env.tabs.get(6)?.groupId, w1GeminiGroups[0]!.id, "tab 6 in merged Gemini group");
+
+  // Untitled & unrelated non-Gemini "Work" groups remain untouched
+  assertEqual(env.tabs.get(7)?.groupId, 30, "untitled group 30 untouched");
+  assertEqual(env.tabs.get(8)?.groupId, 31, "untitled group 31 untouched");
+  assertEqual(env.tabs.get(9)?.groupId, 40, "non-Gemini Work group 40 untouched");
+  assertEqual(env.tabs.get(10)?.groupId, 41, "non-Gemini Work group 41 untouched");
+
+  // Window 2's Castor Pool group was NOT merged across windows
+  assertEqual(env.tabs.get(11)?.groupId, 50, "Window 2 Castor Pool untouched");
+
+  // Concurrent ensureTabInCastorPoolGroup calls in a fresh Window 3 must create ONLY ONE group
+  env.seedTab({ id: 20, windowId: 3, url: `${baseHost}/w3-1`, active: false, groupId: -1 });
+  env.seedTab({ id: 21, windowId: 3, url: `${baseHost}/w3-2`, active: false, groupId: -1 });
+  env.seedTab({ id: 22, windowId: 3, url: `${baseHost}/w3-3`, active: false, groupId: -1 });
+  await Promise.all([
+    pool.ensureTabInCastorPoolGroup(20, 3, { collapse: true }),
+    pool.ensureTabInCastorPoolGroup(21, 3, { collapse: true }),
+    pool.ensureTabInCastorPoolGroup(22, 3, { collapse: true }),
+  ]);
+  const w3CastorGroups = Array.from(env.groups.values()).filter(
+    (g) => g.windowId === 3 && g.title.trim() === CASTOR_TAB_GROUP_TITLE,
+  );
+  assertEqual(
+    w3CastorGroups.length,
+    1,
+    "concurrent ensureTabInCastorPoolGroup creates exactly 1 group",
+  );
+  for (const tid of [20, 21, 22]) {
+    assertEqual(
+      env.tabs.get(tid)?.groupId,
+      w3CastorGroups[0]!.id,
+      `tab ${tid} joined single Window 3 Castor Pool group`,
+    );
+  }
+}
+
 async function run(): Promise<void> {
   await testFullTakeoverAndSessionPersistence();
   await testBusyDemoteAndIdlePromote();
@@ -1208,7 +1358,8 @@ async function run(): Promise<void> {
   await testIdleTtlGcExemptsActiveAndPinned();
   await testEphemeralRelease();
   await testMidTurnAutoRespawn();
-  console.log("tabPool.test.ts: all 7 test suites passed");
+  await testDuplicateSameNameTabGroupConsolidation();
+  console.log("tabPool.test.ts: all 8 test suites passed");
 }
 
 run().catch((err) => {
