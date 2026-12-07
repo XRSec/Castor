@@ -13,7 +13,7 @@ Usage:
 
 Commands:
   status                                       Show daemon & extension status
-  chat <prompt> [--chat <id>] [--account <n>] [--timeout <sec>]
+  chat <prompt> [--chat <id>] [--account <n>] [--timeout <sec>] [--no-wait]
                                                Send a prompt via daemon
   inspect <chatId> [--wait <sec>]              Inspect a chat turn
   find [query] [--limit <n>]                   Find Gemini chats
@@ -219,12 +219,13 @@ async function run(): Promise<void> {
         const prompt = parsed.positionals.join(" ").trim();
         if (!prompt) {
           throw new Error(
-            "Usage: chat <prompt> [--chat <id>] [--account <n>] [--timeout <sec>]",
+            "Usage: chat <prompt> [--chat <id>] [--account <n>] [--timeout <sec>] [--no-wait]",
           );
         }
         const chatId = getStringFlag(parsed.flags, "chat");
         const accountIndex = getIntFlag(parsed.flags, "account");
         const timeoutSec = getNumberFlag(parsed.flags, "timeout");
+        const noWait = Boolean(parsed.flags["no-wait"]);
         const res = await client.chat({
           prompt,
           ...(chatId !== undefined ? { chatId } : {}),
@@ -232,7 +233,7 @@ async function run(): Promise<void> {
           ...(timeoutSec !== undefined
             ? { timeoutMs: Math.round(timeoutSec * 1000) }
             : {}),
-          waitForCompletion: true,
+          waitForCompletion: !noWait,
         });
         process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
         break;

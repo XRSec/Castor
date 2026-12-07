@@ -1,4 +1,5 @@
 import {
+  CASTOR_ALLOW_UNLOAD_EVENT,
   CASTOR_ARM_CLIPBOARD_EVENT,
   CASTOR_CLIPBOARD_CAPTURED_EVENT,
   CASTOR_NETWORK_EVENT,
@@ -25,6 +26,7 @@ declare global {
     __castorClipboardHookInstalled?: boolean;
     __castorVisibilitySpoofInstalled?: boolean;
     __castorNetworkTapInstalled?: boolean;
+    __castorUnloadHookInstalled?: boolean;
   }
 }
 
@@ -517,4 +519,40 @@ function extractFetchUrl(input: RequestInfo | URL): string {
       }
     }
   }
+})();
+
+// 4. Silent Unload / Close Bypass (armed only for Castor-initiated close/reload)
+(() => {
+  if (window.__castorUnloadHookInstalled) {
+    return;
+  }
+  window.__castorUnloadHookInstalled = true;
+
+  let allowUnloadUntil = 0;
+
+  window.addEventListener(CASTOR_ALLOW_UNLOAD_EVENT, () => {
+    allowUnloadUntil = Date.now() + 15_000;
+    try {
+      window.onbeforeunload = null;
+    } catch {
+      // Ignore read-only onbeforeunload.
+    }
+  });
+
+  window.addEventListener(
+    "beforeunload",
+    (event: BeforeUnloadEvent) => {
+      if (Date.now() > allowUnloadUntil) {
+        return;
+      }
+      try {
+        window.onbeforeunload = null;
+      } catch {
+        // Ignore read-only onbeforeunload.
+      }
+      event.stopImmediatePropagation();
+      event.stopPropagation();
+    },
+    true,
+  );
 })();

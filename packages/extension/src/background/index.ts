@@ -1,9 +1,12 @@
 import {
+  CROSS_DEVICE_FOCUS_COOLDOWN_MS,
+  CROSS_DEVICE_POLL_INTERVAL_MS,
   TurnState,
   buildGeminiAppUrl,
   buildGeminiSearchUrl,
   isGeminiChatRoute,
   parseGeminiUrl,
+  type AutoApprovedToolLog,
   type ChatSummary,
   type DebugDumpDomResult,
   type ExtDebugDumpDomParams,
@@ -13,6 +16,8 @@ import {
   type ExtFindChatsResult,
   type ExtInspectTurnParams,
   type ExtInspectTurnResult,
+  type ExtReleaseTabParams,
+  type ExtReleaseTabResult,
   type ExtSendPromptParams,
   type ExtSendPromptResult,
   type RpcRequest,
@@ -21,17 +26,38 @@ import {
 import type {
   BgToContentMessage,
   ContentToBgMessage,
+  DetachedTurnContext,
+  DraftStatusContentResponse,
   ExtractMarkdownContentResponse,
+  OpenChatsResponse,
   ScrapeChatsContentResponse,
+  ScrapeSidebarTopResponse,
   SendPromptContentResponse,
 } from "../shared/messages.js";
 import { performTrustedClick } from "./debuggerClick.js";
-import { GeminiTabPool } from "./tabPool.js";
+import {
+  GeminiTabPool,
+  MidTurnRespawnController,
+  isPendingChatId,
+} from "./tabPool.js";
 import { DaemonWsClient } from "./wsClient.js";
 
 const EXTENSION_VERSION = "0.1.0";
+const TAB_GC_ALARM_NAME = "castor-tab-gc";
+const SIDEBAR_SENSE_COOLDOWN_MS = 30_000;
 
 const tabTitleCache = new Map<number, string>();
+const reconcilingChatTargets = new Map<string, number | "opening">();
+const approvedToolsByChat = new Map<string, AutoApprovedToolLog[]>();
+const sidebarSenseCooldown = new Map<string, number>();
+
+const previousSidebarTopSnapshot = new Map<
+  string,
+  { index: number; title: string }
+>();
+let hasInitialSidebarSnapshot = false;
+let lastSentinelPollAt = 0;
+let sentinelInFlight = false;
 
 function cleanGeminiTitle(rawTitle: string | undefined): string | undefined {
   if (!rawTitle) {
@@ -44,19 +70,77 @@ function cleanGeminiTitle(rawTitle: string | undefined): string | undefined {
   return cleaned;
 }
 
-function isPendingChatId(chatId: string): boolean {
-  const trimmed = chatId.trim();
-  return (
-    !trimmed ||
-    trimmed === "pending" ||
-    trimmed.startsWith("pending:") ||
-    trimmed.startsWith("pending-")
-  );
+async function broadcastOpenChatsSync(openChatIds: string[]): Promise<void> {
+  const records = tabPool.listTabRecords();
+  for (const record of records) {
+    void chrome.tabs
+      .sendMessage(record.tabId, {
+        type: "castor:openChatsSync",
+        openChatIds,
+      } satisfies BgToContentMessage)
+      .catch(() => {});
+  }
 }
+
+const respawnController = new MidTurnRespawnController({
+  hasReconcilingTarget: (chatId) => reconcilingChatTargets.has(chatId),
+  respawnChat: async ({ chatId, url, removedTabId }) => {
+    reconcilingChatTargets.set(chatId, "opening");
+    try {
+      const target = await tabPool.resolveOrOpenReconcileTab({
+        chatId,
+        url,
+        excludeTabId: removedTabId,
+      });
+      reconcilingChatTargets.set(chatId, target.tabId);
+      tabPool.setTabState(target.tabId, TurnState.STREAMING);
+
+      const context: DetachedTurnContext = {
+        chatId,
+        url: target.url,
+        turnCountBefore: 0,
+        userQueryCountBefore: 0,
+        autoApprovedTools: approvedToolsByChat.get(chatId) ?? [],
+      };
+      const resp = await sendTabMessage<{ ok: boolean; error?: string }>(
+        target.tabId,
+        {
+          type: "castor:reconcileDetachedTurn",
+          context,
+        },
+      );
+      if (!resp?.ok) {
+        throw new Error(
+          resp?.error ?? "Content script rejected mid-turn auto-respawn",
+        );
+      }
+    } catch (err) {
+      reconcilingChatTargets.delete(chatId);
+      throw err;
+    }
+  },
+  emitTurnError: ({ chatId, tabId, url, previousState, error }) => {
+    approvedToolsByChat.delete(chatId);
+    wsClient.sendEvent("turn_state_changed", {
+      snapshot: {
+        chatId,
+        tabId,
+        url,
+        state: TurnState.ERROR,
+        previewText: "",
+        autoApprovedTools: [],
+        error,
+        updatedAt: Date.now(),
+      },
+      previousState,
+    });
+  },
+});
 
 const tabPool = new GeminiTabPool({
   onChatIdAssigned: (payload) => {
-    const title = cleanGeminiTitle(payload.title) ?? tabTitleCache.get(payload.tabId);
+    const title =
+      cleanGeminiTitle(payload.title) ?? tabTitleCache.get(payload.tabId);
     if (title) {
       tabTitleCache.set(payload.tabId, title);
     }
@@ -66,14 +150,85 @@ const tabPool = new GeminiTabPool({
     });
   },
   onSessionObserved: (payload) => {
-    const title = cleanGeminiTitle(payload.title) ?? tabTitleCache.get(payload.tabId);
-    if (title) {
+    const title =
+      cleanGeminiTitle(payload.title) ??
+      (payload.tabId !== undefined
+        ? tabTitleCache.get(payload.tabId)
+        : undefined);
+    if (title && payload.tabId !== undefined) {
       tabTitleCache.set(payload.tabId, title);
     }
     wsClient.sendEvent("session_observed", {
       ...payload,
       ...(title ? { title } : {}),
     });
+  },
+  onOpenChatsChanged: (openChatIds) => {
+    void broadcastOpenChatsSync(openChatIds);
+  },
+  onTabRemoved: (info) => {
+    tabTitleCache.delete(info.tabId);
+    if (info.intentional) {
+      return;
+    }
+    const wasActive =
+      info.state !== undefined &&
+      info.state !== TurnState.IDLE &&
+      info.state !== TurnState.ERROR;
+    const chatId = info.chatId
+      ? normalizeChatId(info.chatId, info.tabId)
+      : undefined;
+    if (!wasActive || !chatId) {
+      return;
+    }
+
+    const trackedTarget = reconcilingChatTargets.get(chatId);
+    if (trackedTarget !== undefined && trackedTarget !== info.tabId) {
+      return;
+    }
+    if (trackedTarget === info.tabId) {
+      reconcilingChatTargets.delete(chatId);
+      respawnController.clearChat(chatId);
+      approvedToolsByChat.delete(chatId);
+      wsClient.sendEvent("turn_state_changed", {
+        snapshot: {
+          chatId,
+          tabId: info.tabId,
+          url: info.url || "https://gemini.google.com/app",
+          state: TurnState.ERROR,
+          previewText: "",
+          autoApprovedTools: [],
+          error: `Gemini tab (${info.tabId}) was closed while turn was active (${info.state})`,
+          updatedAt: Date.now(),
+        },
+        previousState: info.state,
+      });
+      return;
+    }
+
+    const outcome = respawnController.handleUnexpectedActiveTabRemoved({
+      tabId: info.tabId,
+      chatId,
+      ...(info.url !== undefined ? { url: info.url } : {}),
+      ...(info.state !== undefined ? { state: info.state } : {}),
+    });
+    if (outcome === "ignored") {
+      // Non-respawnable active state such as NEEDS_HUMAN_APPROVAL
+      approvedToolsByChat.delete(chatId);
+      wsClient.sendEvent("turn_state_changed", {
+        snapshot: {
+          chatId,
+          tabId: info.tabId,
+          url: info.url || "https://gemini.google.com/app",
+          state: TurnState.ERROR,
+          previewText: "",
+          autoApprovedTools: [],
+          error: `Gemini tab (${info.tabId}) was closed while turn was active (${info.state})`,
+          updatedAt: Date.now(),
+        },
+        previousState: info.state,
+      });
+    }
   },
 });
 
@@ -104,15 +259,140 @@ function normalizeChatId(rawChatId: string, tabId: number): string {
   return tabPool.getChatIdForTab(tabId) ?? `pending:${tabId}`;
 }
 
+function hasTabDriftedFromChat(
+  tabId: number,
+  snapshotChatId: string,
+  snapshotState: TurnState,
+  senderTabUrl?: string,
+): boolean {
+  if (isPendingChatId(snapshotChatId)) {
+    return false;
+  }
+  if (tabPool.wasChatDetachedFromTab(tabId, snapshotChatId)) {
+    return true;
+  }
+  const currentTabChatId = tabPool.getChatIdForTab(tabId);
+  if (currentTabChatId !== undefined && !isPendingChatId(currentTabChatId)) {
+    return currentTabChatId !== snapshotChatId;
+  }
+  const currentTabUrl = tabPool.getTabUrl(tabId);
+  if (currentTabUrl !== undefined) {
+    const parsedTabUrl = parseGeminiUrl(currentTabUrl);
+    if (!parsedTabUrl.isGemini || !isGeminiChatRoute(parsedTabUrl.route)) {
+      return true;
+    }
+    if (
+      !parsedTabUrl.chatId &&
+      snapshotState === TurnState.ERROR &&
+      tabPool.isTabIdle(tabId)
+    ) {
+      return true;
+    }
+  }
+  if (senderTabUrl !== undefined) {
+    const parsedSenderUrl = parseGeminiUrl(senderTabUrl);
+    if (
+      !parsedSenderUrl.isGemini ||
+      !isGeminiChatRoute(parsedSenderUrl.route)
+    ) {
+      return true;
+    }
+    if (
+      parsedSenderUrl.chatId !== undefined &&
+      parsedSenderUrl.chatId !== snapshotChatId
+    ) {
+      return true;
+    }
+    if (
+      !parsedSenderUrl.chatId &&
+      snapshotState === TurnState.ERROR &&
+      tabPool.isTabIdle(tabId)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function handleSendPrompt(
   params: ExtSendPromptParams,
 ): Promise<ExtSendPromptResult> {
+  if (
+    params.asyncDispatch &&
+    params.chatId &&
+    !params.newChat &&
+    params.tabId === undefined &&
+    tabPool.getTabIdForChat(params.chatId) === undefined
+  ) {
+    const targetChatId = params.chatId;
+    const targetUrl = buildGeminiAppUrl({
+      chatId: targetChatId,
+      accountIndex: params.accountIndex,
+    });
+
+    void (async () => {
+      try {
+        const resolved = await tabPool.resolveOrOpenTab({
+          chatId: targetChatId,
+          accountIndex: params.accountIndex,
+        });
+        if (params.ephemeral) {
+          tabPool.setTabEphemeral(resolved.tabId, true);
+        }
+        tabPool.setTabState(resolved.tabId, TurnState.DISPATCHING);
+        let resp: SendPromptContentResponse;
+        try {
+          resp = await sendTabMessage<SendPromptContentResponse>(
+            resolved.tabId,
+            {
+              type: "castor:sendPrompt",
+              prompt: params.prompt,
+            },
+          );
+        } catch (err) {
+          if (tabPool.getTabState(resolved.tabId) === TurnState.DISPATCHING) {
+            tabPool.setTabState(resolved.tabId, TurnState.IDLE);
+          }
+          throw err;
+        }
+        if (!resp?.ok) {
+          if (tabPool.getTabState(resolved.tabId) === TurnState.DISPATCHING) {
+            tabPool.setTabState(resolved.tabId, TurnState.IDLE);
+          }
+          throw new Error(resp?.error ?? "Failed to inject and send prompt");
+        }
+      } catch (err) {
+        wsClient.sendEvent("turn_state_changed", {
+          snapshot: {
+            chatId: targetChatId,
+            url: targetUrl,
+            state: TurnState.ERROR,
+            previewText: "",
+            autoApprovedTools: [],
+            error: err instanceof Error ? err.message : String(err),
+            updatedAt: Date.now(),
+          },
+        });
+      }
+    })();
+
+    return {
+      chatId: targetChatId,
+      url: targetUrl,
+      accepted: true,
+    };
+  }
+
   const resolved = await tabPool.resolveOrOpenTab({
     chatId: params.chatId,
     newChat: params.newChat,
     accountIndex: params.accountIndex,
     tabId: params.tabId,
   });
+
+  if (params.ephemeral) {
+    tabPool.setTabEphemeral(resolved.tabId, true);
+  }
 
   // Reserve tab state immediately so concurrent RPCs cannot pick this tab before turnStateChanged arrives.
   tabPool.setTabState(resolved.tabId, TurnState.DISPATCHING);
@@ -166,14 +446,51 @@ async function handleSendPrompt(
 async function handleInspectTurn(
   params: ExtInspectTurnParams,
 ): Promise<ExtInspectTurnResult> {
-  const resolved = await tabPool.resolveExistingTab({
-    chatId: params.chatId,
-    tabId: params.tabId,
-  });
+  let resolved;
+  let freshlyOpened = false;
+
+  if (
+    params.forceRefresh &&
+    params.chatId &&
+    params.tabId === undefined &&
+    tabPool.getTabIdForChat(params.chatId) === undefined
+  ) {
+    resolved = await tabPool.openBackgroundTabForChat(params.chatId);
+    freshlyOpened = true;
+  } else {
+    resolved = await tabPool.resolveExistingTab({
+      chatId: params.chatId,
+      tabId: params.tabId,
+    });
+  }
+
+  if (params.forceRefresh) {
+    if (!freshlyOpened && tabPool.isTabIdle(resolved.tabId)) {
+      const draftStatus = await sendTabMessage<DraftStatusContentResponse>(
+        resolved.tabId,
+        { type: "castor:getDraftStatus" },
+      ).catch(() => null);
+      if (
+        draftStatus &&
+        draftStatus.draftLength === 0 &&
+        !draftStatus.isBusy &&
+        tabPool.isTabIdle(resolved.tabId)
+      ) {
+        await tabPool.reloadTabAndWaitReady(resolved.tabId);
+      }
+    }
+    wsClient.sendEvent("cache_invalidated", {
+      chatId: resolved.chatId,
+      tabId: resolved.tabId,
+      reason: "force_refresh",
+    });
+  }
 
   const snapshot = await sendTabMessage<TurnSnapshot>(resolved.tabId, {
     type: "castor:inspectTurn",
-    includeMarkdown: params.includeMarkdown,
+    includeMarkdown: params.forceRefresh
+      ? (params.includeMarkdown ?? true)
+      : params.includeMarkdown,
   });
 
   let title = cleanGeminiTitle(snapshot.title);
@@ -216,24 +533,50 @@ async function handleExtractMarkdown(
     },
   );
 
-  return {
+  const result: ExtExtractMarkdownResult = {
     chatId: normalizeChatId(extracted.chatId, resolved.tabId),
     tabId: resolved.tabId,
     markdown: extracted.markdown,
     method: extracted.method,
   };
+
+  if (params.releaseIfEphemeral || tabPool.isTabEphemeral(resolved.tabId)) {
+    await tabPool.releaseEphemeralTab(resolved.tabId);
+  }
+
+  return result;
+}
+
+async function handleReleaseTab(
+  params: ExtReleaseTabParams,
+): Promise<ExtReleaseTabResult> {
+  return tabPool.releaseTab({
+    chatId: params.chatId,
+    tabId: params.tabId,
+    onlyIfEphemeral: params.onlyIfEphemeral,
+  });
 }
 
 async function handleFindChats(
   params: ExtFindChatsParams,
 ): Promise<ExtFindChatsResult> {
   const limit = params.limit ?? 20;
+  const syncCloud = params.syncCloud ?? true;
   const openTabs = await tabPool.listOpenChats();
   const byChatId = new Map<string, ChatSummary>();
 
   const queryLower = params.query?.trim().toLowerCase();
 
   for (const chat of openTabs) {
+    if (params.accountIndex !== undefined) {
+      const parsed = parseGeminiUrl(chat.url);
+      if (
+        parsed.accountIndex !== undefined &&
+        parsed.accountIndex !== params.accountIndex
+      ) {
+        continue;
+      }
+    }
     if (
       queryLower &&
       !chat.title.toLowerCase().includes(queryLower) &&
@@ -242,7 +585,20 @@ async function handleFindChats(
     ) {
       continue;
     }
-    byChatId.set(chat.chatId, chat);
+    byChatId.set(chat.chatId, {
+      ...chat,
+      status:
+        chat.tabId !== undefined
+          ? tabPool.getTabState(chat.tabId)
+          : TurnState.IDLE,
+    });
+  }
+
+  if (!syncCloud) {
+    return {
+      chats: Array.from(byChatId.values()).slice(0, limit),
+      source: "tabs",
+    };
   }
 
   if (params.query && params.query.trim().length > 0) {
@@ -297,9 +653,14 @@ async function handleFindChats(
           ...item,
           tabId: existing.tabId,
           isOpenTab: true,
+          status: existing.status ?? TurnState.IDLE,
         });
       } else {
-        byChatId.set(item.chatId, item);
+        byChatId.set(item.chatId, {
+          ...item,
+          isOpenTab: false,
+          status: "cloud_only",
+        });
       }
     }
 
@@ -347,9 +708,14 @@ async function handleFindChats(
         ...item,
         tabId: existing.tabId,
         isOpenTab: true,
+        status: existing.status ?? TurnState.IDLE,
       });
     } else {
-      byChatId.set(item.chatId, item);
+      byChatId.set(item.chatId, {
+        ...item,
+        isOpenTab: false,
+        status: "cloud_only",
+      });
     }
   }
 
@@ -422,6 +788,220 @@ async function handleDebugDumpDom(
   });
 }
 
+async function handleTurnDetached(
+  context: DetachedTurnContext,
+  sourceTabId?: number,
+): Promise<void> {
+  const emitDetachedError = (errorMessage: string, tabId?: number): void => {
+    wsClient.sendEvent("turn_state_changed", {
+      snapshot: {
+        chatId: context.chatId,
+        ...(tabId !== undefined ? { tabId } : {}),
+        url: context.url || "https://gemini.google.com/app",
+        state: TurnState.ERROR,
+        previewText: "",
+        autoApprovedTools: context.autoApprovedTools ?? [],
+        error: errorMessage,
+        updatedAt: Date.now(),
+      },
+    });
+  };
+
+  if (!context.chatId || isPendingChatId(context.chatId)) {
+    emitDetachedError(
+      `Cannot reconcile detached turn without a persistent chatId (${context.chatId || "empty"})`,
+      sourceTabId,
+    );
+    return;
+  }
+
+  const existingTarget = reconcilingChatTargets.get(context.chatId);
+  if (existingTarget !== undefined) {
+    if (typeof sourceTabId === "number" && existingTarget === sourceTabId) {
+      tabPool.detachChatFromTab(sourceTabId, context.chatId);
+      reconcilingChatTargets.delete(context.chatId);
+      emitDetachedError(
+        `Recovery tab (${sourceTabId}) navigated away from chat ${context.chatId} during reconciliation`,
+        sourceTabId,
+      );
+      return;
+    }
+    return;
+  }
+
+  if (typeof sourceTabId === "number") {
+    tabPool.detachChatFromTab(sourceTabId, context.chatId);
+  }
+
+  reconcilingChatTargets.set(context.chatId, "opening");
+
+  try {
+    const target = await tabPool.resolveOrOpenReconcileTab({
+      chatId: context.chatId,
+      url: context.url,
+      ...(sourceTabId !== undefined ? { excludeTabId: sourceTabId } : {}),
+    });
+    reconcilingChatTargets.set(context.chatId, target.tabId);
+    tabPool.setTabState(target.tabId, TurnState.STREAMING);
+
+    const resp = await sendTabMessage<{ ok: boolean; error?: string }>(
+      target.tabId,
+      {
+        type: "castor:reconcileDetachedTurn",
+        context,
+      },
+    );
+    if (!resp?.ok) {
+      throw new Error(
+        resp?.error || "Content script rejected detached turn reconciliation",
+      );
+    }
+  } catch (err) {
+    const tracked = reconcilingChatTargets.get(context.chatId);
+    reconcilingChatTargets.delete(context.chatId);
+    if (tracked === undefined) {
+      return;
+    }
+    if (typeof tracked === "number") {
+      tabPool.setTabState(tracked, TurnState.ERROR);
+    }
+    emitDetachedError(
+      `Failed to reconcile detached chat ${context.chatId}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      typeof tracked === "number" ? tracked : undefined,
+    );
+  }
+}
+
+async function runCrossDeviceSentinel(
+  trigger: "alarm" | "focus",
+): Promise<void> {
+  if (sentinelInFlight) {
+    return;
+  }
+  const now = Date.now();
+  const minInterval =
+    trigger === "focus"
+      ? CROSS_DEVICE_FOCUS_COOLDOWN_MS
+      : CROSS_DEVICE_POLL_INTERVAL_MS;
+  if (now - lastSentinelPollAt < minInterval) {
+    return;
+  }
+
+  const records = tabPool.listTabRecords();
+  let probeTabId: number | undefined;
+  for (const rec of records) {
+    if (rec.state !== TurnState.IDLE) {
+      continue;
+    }
+    const live = await chrome.tabs.get(rec.tabId).catch(() => null);
+    if (live && !live.discarded) {
+      probeTabId = rec.tabId;
+      if (rec.active) {
+        break;
+      }
+    }
+  }
+
+  if (probeTabId === undefined) {
+    return;
+  }
+
+  sentinelInFlight = true;
+  lastSentinelPollAt = now;
+  try {
+    const res = await sendTabMessage<ScrapeSidebarTopResponse>(probeTabId, {
+      type: "castor:scrapeSidebarTop",
+      limit: 10,
+    }).catch(() => null);
+
+    if (!res?.chats || res.chats.length === 0) {
+      return;
+    }
+
+    for (const item of res.chats) {
+      if (!item.chatId || isPendingChatId(item.chatId)) {
+        continue;
+      }
+      const prev = previousSidebarTopSnapshot.get(item.chatId);
+      const openTabId = tabPool.getTabIdForChat(item.chatId);
+
+      if (!prev && openTabId === undefined) {
+        wsClient.sendEvent("session_observed", {
+          chatId: item.chatId,
+          url: item.url,
+          ...(item.title ? { title: item.title } : {}),
+          reason: "sidebar_discovered",
+        });
+      }
+
+      if (
+        hasInitialSidebarSnapshot &&
+        item.index === 0 &&
+        (!prev || prev.index > 0) &&
+        openTabId !== undefined &&
+        tabPool.isTabIdle(openTabId)
+      ) {
+        wsClient.sendEvent("cache_invalidated", {
+          chatId: item.chatId,
+          tabId: openTabId,
+          reason: "sidebar_promoted",
+        });
+
+        const draftStatus = await sendTabMessage<DraftStatusContentResponse>(
+          openTabId,
+          { type: "castor:getDraftStatus" },
+        ).catch(() => null);
+
+        if (
+          draftStatus &&
+          draftStatus.draftLength === 0 &&
+          !draftStatus.isBusy &&
+          tabPool.isTabIdle(openTabId)
+        ) {
+          void tabPool.reloadTabAndWaitReady(openTabId).catch(() => {});
+        }
+      }
+    }
+
+    previousSidebarTopSnapshot.clear();
+    for (const item of res.chats) {
+      if (item.chatId && !isPendingChatId(item.chatId)) {
+        previousSidebarTopSnapshot.set(item.chatId, {
+          index: item.index,
+          title: item.title,
+        });
+      }
+    }
+    hasInitialSidebarSnapshot = true;
+  } finally {
+    sentinelInFlight = false;
+  }
+}
+
+function setupTabGcAndSentinel(): void {
+  try {
+    void chrome.alarms.create(TAB_GC_ALARM_NAME, { periodInMinutes: 1 });
+  } catch {
+    // Ignore if alarms API is unavailable.
+  }
+
+  chrome.alarms?.onAlarm?.addListener((alarm) => {
+    if (alarm.name === TAB_GC_ALARM_NAME) {
+      void tabPool.runIdleTtlGc();
+      void tabPool.enforcePoolCapacity();
+      void runCrossDeviceSentinel("alarm");
+    }
+  });
+
+  chrome.windows?.onFocusChanged?.addListener((windowId) => {
+    if (windowId !== chrome.windows.WINDOW_ID_NONE) {
+      void runCrossDeviceSentinel("focus");
+    }
+  });
+}
+
 async function handleDaemonRpcRequest(req: RpcRequest): Promise<unknown> {
   const params = (req.params ?? {}) as Record<string, unknown>;
 
@@ -438,6 +1018,8 @@ async function handleDaemonRpcRequest(req: RpcRequest): Promise<unknown> {
       return handleFindChats(params as unknown as ExtFindChatsParams);
     case "ext.debugDumpDom":
       return handleDebugDumpDom(params as unknown as ExtDebugDumpDomParams);
+    case "ext.releaseTab":
+      return handleReleaseTab(params as unknown as ExtReleaseTabParams);
     default:
       throw new Error(`Unsupported extension RPC method: ${req.method}`);
   }
@@ -457,15 +1039,53 @@ chrome.runtime.onMessage.addListener(
 
     switch (message.type) {
       case "castor:turnStateChanged": {
-        if (tabId !== undefined) {
+        const tabDrifted =
+          tabId !== undefined &&
+          hasTabDriftedFromChat(
+            tabId,
+            message.snapshot.chatId,
+            message.snapshot.state,
+            sender.tab?.url,
+          );
+        if (tabId !== undefined && !tabDrifted) {
           tabPool.setTabState(tabId, message.snapshot.state);
         }
-        const resolvedTitle =
-          cleanGeminiTitle(message.snapshot.title) ??
-          cleanGeminiTitle(sender.tab?.title) ??
-          (tabId !== undefined ? tabTitleCache.get(tabId) : undefined);
-        if (tabId !== undefined && resolvedTitle) {
+        const resolvedTitle = tabDrifted
+          ? cleanGeminiTitle(message.snapshot.title)
+          : cleanGeminiTitle(message.snapshot.title) ??
+            cleanGeminiTitle(sender.tab?.title) ??
+            (tabId !== undefined ? tabTitleCache.get(tabId) : undefined);
+        if (tabId !== undefined && !tabDrifted && resolvedTitle) {
           tabTitleCache.set(tabId, resolvedTitle);
+        }
+        const resolvedChatId =
+          tabId !== undefined
+            ? normalizeChatId(message.snapshot.chatId, tabId)
+            : message.snapshot.chatId;
+        if (!isPendingChatId(resolvedChatId)) {
+          if (message.snapshot.autoApprovedTools?.length) {
+            approvedToolsByChat.set(
+              resolvedChatId,
+              message.snapshot.autoApprovedTools,
+            );
+          }
+          if (
+            message.snapshot.state === TurnState.IDLE ||
+            message.snapshot.state === TurnState.ERROR
+          ) {
+            respawnController.clearChat(resolvedChatId);
+            approvedToolsByChat.delete(resolvedChatId);
+          }
+        }
+        if (
+          message.snapshot.state === TurnState.IDLE ||
+          message.snapshot.state === TurnState.ERROR ||
+          message.snapshot.state === TurnState.NEEDS_HUMAN_APPROVAL
+        ) {
+          const trackedTarget = reconcilingChatTargets.get(resolvedChatId);
+          if (trackedTarget === undefined || trackedTarget === tabId) {
+            reconcilingChatTargets.delete(resolvedChatId);
+          }
         }
         const enrichedSnapshot: TurnSnapshot = {
           ...message.snapshot,
@@ -473,7 +1093,7 @@ chrome.runtime.onMessage.addListener(
           ...(tabId !== undefined
             ? {
                 tabId,
-                chatId: normalizeChatId(message.snapshot.chatId, tabId),
+                chatId: resolvedChatId,
               }
             : {}),
         };
@@ -488,14 +1108,23 @@ chrome.runtime.onMessage.addListener(
       }
 
       case "castor:sessionObserved": {
-        if (tabId !== undefined) {
+        const tabDrifted =
+          tabId !== undefined &&
+          hasTabDriftedFromChat(
+            tabId,
+            message.snapshot.chatId,
+            message.snapshot.state,
+            sender.tab?.url,
+          );
+        if (tabId !== undefined && !tabDrifted) {
           tabPool.setTabState(tabId, message.snapshot.state);
         }
-        const resolvedTitle =
-          cleanGeminiTitle(message.snapshot.title) ??
-          cleanGeminiTitle(sender.tab?.title) ??
-          (tabId !== undefined ? tabTitleCache.get(tabId) : undefined);
-        if (tabId !== undefined && resolvedTitle) {
+        const resolvedTitle = tabDrifted
+          ? cleanGeminiTitle(message.snapshot.title)
+          : cleanGeminiTitle(message.snapshot.title) ??
+            cleanGeminiTitle(sender.tab?.title) ??
+            (tabId !== undefined ? tabTitleCache.get(tabId) : undefined);
+        if (tabId !== undefined && !tabDrifted && resolvedTitle) {
           tabTitleCache.set(tabId, resolvedTitle);
         }
         const resolvedChatId =
@@ -568,6 +1197,81 @@ chrome.runtime.onMessage.addListener(
         return true;
       }
 
+      case "castor:turnDetached": {
+        void handleTurnDetached(message.context, tabId);
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      case "castor:handoffNavigation": {
+        if (tabId === undefined) {
+          sendResponse({ ok: false, error: "Missing sender tabId" });
+          return false;
+        }
+        void tabPool
+          .handleNavigationHandoff(tabId, {
+            reason: message.reason,
+            ...(message.targetChatId !== undefined
+              ? { targetChatId: message.targetChatId }
+              : {}),
+            ...(message.targetUrl !== undefined
+              ? { targetUrl: message.targetUrl }
+              : {}),
+            ...(message.isNewChat !== undefined
+              ? { isNewChat: message.isNewChat }
+              : {}),
+            ...(message.currentChatId !== undefined
+              ? { currentChatId: message.currentChatId }
+              : {}),
+            currentUrl: message.currentUrl,
+          })
+          .then((res) => sendResponse(res))
+          .catch((err) =>
+            sendResponse({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        return true;
+      }
+
+      case "castor:getOpenChats": {
+        sendResponse({
+          openChatIds: tabPool.getOpenChatIds(),
+        } satisfies OpenChatsResponse);
+        return false;
+      }
+
+      case "castor:sidebarActiveChats": {
+        const senderAccountIndex = sender.tab?.url
+          ? parseGeminiUrl(sender.tab.url).accountIndex
+          : undefined;
+        const now = Date.now();
+        for (const item of message.chats) {
+          if (!item.isActive || !item.chatId || isPendingChatId(item.chatId)) {
+            continue;
+          }
+          if (tabPool.getTabIdForChat(item.chatId) !== undefined) {
+            continue;
+          }
+          const lastAttempt = sidebarSenseCooldown.get(item.chatId);
+          if (
+            lastAttempt !== undefined &&
+            now - lastAttempt < SIDEBAR_SENSE_COOLDOWN_MS
+          ) {
+            continue;
+          }
+          sidebarSenseCooldown.set(item.chatId, now);
+          const itemAccountIndex =
+            parseGeminiUrl(item.url).accountIndex ?? senderAccountIndex;
+          void tabPool
+            .openBackgroundTabForChat(item.chatId, itemAccountIndex)
+            .catch(() => {});
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
+
       default:
         return false;
     }
@@ -611,19 +1315,18 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   }
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  tabTitleCache.delete(tabId);
-});
-
 chrome.runtime.onInstalled.addListener(() => {
   wsClient.ensureConnected();
+  setupTabGcAndSentinel();
   void tabPool.init();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   wsClient.ensureConnected();
+  setupTabGcAndSentinel();
   void tabPool.init();
 });
 
+setupTabGcAndSentinel();
 void tabPool.init();
 wsClient.start();

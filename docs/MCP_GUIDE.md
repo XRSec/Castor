@@ -2,7 +2,7 @@
 
 本文档面向需要在 **Claude Code、Cursor、Claude Desktop、Codex CLI** 或任意 **HTTP Streamable / SSE** 客户端中接入 Castor（MCP Server 名称：`castor-gemini-mcp`）的开发者与 Agent 使用者，涵盖架构原理、多客户端配置模板、参数与环境变量，以及 **MCP 工具调用 SOP 与专属行为说明**。
 
-> 下文示例中的 `/path/to/Castor` 请替换为你本机克隆 Castor 仓库的绝对路径，并确保已提前完成 `pnpm install && pnpm build` 与 Chrome 扩展加载（详见 [README.md](../README.md)）。
+> 下文示例中的 `/path/to/Castor` 请替换为你本机克隆 Castor 仓库的绝对路径，并确保已提前完成 `pnpm install && pnpm build` 与 Chrome 扩展加载（构建产物目录 `packages/extension/dist`，详见 [README.md](../README.md)）。
 
 ---
 
@@ -26,7 +26,12 @@ Castor 由三部分协作构成：
 
 ## 2. MCP 客户端配置模板
 
-`@castor/server` 入口文件为 `/path/to/Castor/packages/server/dist/index.js`（亦可通过包内 bin `castor-mcp` 启动）。
+`@castor/server` 入口文件为 `/path/to/Castor/packages/server/dist/index.js`（亦可通过包内 bin `castor-mcp` 启动）。在仓库根目录也可直接使用封装脚本：
+- `pnpm start` / `npm run start`：以 **stdio** 模式启动（`node packages/server/dist/index.js`）。
+- `pnpm start:http` / `npm run start:http`：以 **常驻 HTTP/SSE** 模式启动（`node packages/server/dist/index.js --http`，日常推荐）。
+- `pnpm dev:http` / `npm run dev:http`：以 **开发热重载** 模式启动（`tsx watch`，修改源码会自动重启并断开当前连接）。
+
+> MCP 客户端配置文件（如 `.mcp.json`、`claude_desktop_config.json`、`config.toml`）中由客户端直接拉起进程时，请保留绝对路径 `node /path/to/Castor/packages/server/dist/index.js`。
 
 ### 2.1 Claude Code
 
@@ -40,7 +45,7 @@ claude mcp add --transport stdio castor \
   -- node /path/to/Castor/packages/server/dist/index.js
 ```
 
-若已常驻运行 HTTP/SSE Daemon（见 [2.5 节](#25-http-streamable--sse-常驻服务与健康检查)），可直接添加 Streamable HTTP：
+若已常驻运行 HTTP/SSE Daemon（见 [2.5 节](#25-http-streamable-与旧版-sse-客户端)），可直接添加 Streamable HTTP：
 
 ```bash
 claude mcp add --transport http castor http://127.0.0.1:18961/mcp
@@ -146,20 +151,29 @@ url = "http://127.0.0.1:18961/mcp"
 
 ### 2.5 HTTP Streamable 与旧版 SSE 客户端
 
-先在独立终端启动开启 HTTP/SSE 传输的 Daemon：
+先在独立终端进入 Castor 仓库根目录，使用推荐的常驻脚本启动 HTTP/SSE 服务（监听 `127.0.0.1:18961` 提供 HTTP/SSE，同时监听 `127.0.0.1:18960` 提供扩展 WebSocket）：
+
+```bash
+pnpm start:http
+# 或使用 npm：
+npm run start:http
+```
+
+> **开发模式与常驻模式的区别**：
+> - `pnpm start:http` / `npm run start:http`：运行编译后的 `packages/server/dist/index.js --http`，进程常驻稳定，**适合日常使用**。
+> - `pnpm dev:http` / `npm run dev:http`：通过 `pnpm --filter @castor/server exec tsx watch src/index.ts --http` 启动开发热重载模式，**仅适合本地开发调试**——修改服务端源码会自动重启进程并断开当前活跃连接。
+
+若需在仓库外启动或自定义端口/参数，可直接使用绝对路径调用编译产物（或通过环境变量启用）：
 
 ```bash
 node /path/to/Castor/packages/server/dist/index.js --http --http-port 18961
-```
-
-也可以通过环境变量启用：
-
-```bash
+# 或通过环境变量：
 CASTOR_HTTP_PORT=18961 node /path/to/Castor/packages/server/dist/index.js
 ```
 
 启动后暴露以下 HTTP 端点：
 - **Streamable HTTP（推荐）**：`http://127.0.0.1:18961/mcp`（支持 `POST` / `GET` / `DELETE` 与 `mcp-session-id` 会话管理）
+  - **404 会话自动恢复（Session Re-handshake）**：若 Daemon 重启或会话过期导致请求携带了已失效的 `mcp-session-id`，`/mcp` 会返回 HTTP `404`，客户端收到 `404` 后可自动清理旧 session ID 并重新发起 `initialize` 握手恢复会话，无需人工重启客户端。
 - **旧版 SSE**：`GET http://127.0.0.1:18961/sse` + `POST http://127.0.0.1:18961/messages?sessionId=<id>`
 - **健康检查**：`GET http://127.0.0.1:18961/health`
 
@@ -208,35 +222,46 @@ curl -s http://127.0.0.1:18961/health
 
 #### 1) `castor_chat`
 
-向 Gemini Web 发送一条 Prompt（新建会话或续接已有 `chat_id`），在等待期间自动按 `policy.json` 处理只读工具审批，直至完成、需要人工确认、超时或出错。
+向 Gemini Web 发送一条 Prompt（新建会话或续接已有 `chat_id`），在等待期间自动按 `policy.json` 处理只读工具审批，直至完成、需要人工确认、超时或出错；亦支持冷启动快速异步派发与阅后即焚模式。
 
 - **输入参数**：
   - `prompt`（`string`，必填，非空）：要发送给 Gemini 的提示词。
   - `chat_id`（`string`，可选）：已有 Gemini 会话 ID（如从 URL `/app/<chat_id>` 或 `castor_find_chats` 获取）；省略则新建会话。
   - `account_index`（`integer >= 0`，可选）：指定 Google 多账号索引（`/u/<n>`）。
   - `wait_timeout_sec`（`number > 0`，可选，默认 `90`）：最大等待完成秒数。
+  - `wait_for_completion`（`boolean`，可选，默认 `true`）：是否阻塞等待本轮完成；设为 `false` 时在冷启动/扩展接收 Prompt 后立即返回 `status: "dispatched"`，适合异步回调唤醒与低延迟派发场景。
+  - `ephemeral`（`boolean`，可选，默认 `false`）：阅后即焚模式；设为 `true` 时，在提取完无损 Markdown 后自动关闭对应的后台标签页，适合无需保留浏览器上下文的一次性查询（不占用 5 标签页后台池配额）。
 
 #### 2) `castor_inspect`
 
-检查指定 `chat_id` 当前轮次的状态、实时预览文本、完整 Markdown、待人工审批的工具信息以及自动放行记录，支持阻塞等待至 `IDLE`。
+检查指定 `chat_id` 当前轮次的状态、实时预览文本、完整 Markdown、待人工审批的工具信息以及自动放行记录，支持阻塞等待至 `IDLE` 与离线缓存秒回。
 
 - **输入参数**：
   - `chat_id`（`string`，必填，非空）：目标 Gemini 会话 ID。
   - `wait_until_idle_sec`（`number >= 0`，可选，默认 `0`）：大于 `0` 时会在服务端挂起等待，直到轮次进入终态（`IDLE` / `NEEDS_HUMAN_APPROVAL` / `ERROR`）或超出该秒数。
+  - `force_refresh`（`boolean`，可选，默认 `false`）：
+    - `false`（默认）：若该会话标签页已关闭且本地存在可用快照缓存，**直接秒回本地缓存**，避免无谓打开/加载浏览器标签页。
+    - `true`：强制刷新；若标签页已打开则重载页面（或重新打开对应 `chat_id` 标签页）以拉取最新的云端或移动端对话轮次。
 
 #### 3) `castor_find_chats`
 
-在已打开的 Gemini 浏览器标签页以及 Gemini 历史/侧边栏中检索会话，用于恢复上下文或查找 `chat_id`。
+在已打开的 Gemini 浏览器标签页、本地历史缓存以及 Gemini 云端侧边栏/搜索中检索会话，用于恢复上下文或查找 `chat_id`。
 
 - **输入参数**：
   - `query`（`string`，可选）：按标题或关键词过滤；省略则返回最近会话。
+  - `account_index`（`integer >= 0`，可选）：限定检索的 Google 账号索引（`/u/<n>`）。
   - `limit`（`integer > 0`，可选，默认 `20`）：最大返回条数。
+  - `sync_cloud`（`boolean`，可选，默认 `true`）：是否同步检索 Gemini 云端侧边栏/搜索历史；设为 `false` 时仅检索本地已打开标签页与缓存历史（极速离线检索）。
+- **返回条目的 `status` 状态提示**：每条命中会话除 `chatId`、`title`、`url`、`isOpenTab` 外，还可携带状态提示：
+  - `TurnState`（如 `IDLE`、`STREAMING`、`WAITING_APPROVAL`、`NEEDS_HUMAN_APPROVAL` 等）：对应当前已打开标签页的实时运行态。
+  - `closed_cached`：标签页已关闭，但本地缓存中存在可秒回的会话记录（调用 `castor_inspect` 默认可直接命中缓存）。
+  - `cloud_only`：仅存在于 Gemini 云端历史/侧边栏，尚未在本地缓存或打开（如需查看最新内容，可传 `force_refresh: true` 调用 `castor_inspect`）。
 
 #### `castor_chat` / `castor_inspect` 返回 JSON 结构
 
 ```json
 {
-  "status": "completed | needs_human_approval | timeout | error",
+  "status": "completed | dispatched | needs_human_approval | timeout | error",
   "chat_id": "abc123def456",
   "url": "https://gemini.google.com/app/abc123def456",
   "title": "会话标题",
@@ -272,23 +297,25 @@ curl -s http://127.0.0.1:18961/health
 - `IDLE` -> `completed`
 - `NEEDS_HUMAN_APPROVAL` -> `needs_human_approval`
 - `ERROR` -> `error`
-- `DISPATCHING` / `STREAMING` / `WAITING_APPROVAL` / `EXECUTING_TOOL` -> `timeout`
+- `DISPATCHING` / `STREAMING` / `WAITING_APPROVAL` / `EXECUTING_TOOL` -> `dispatched`（当 `wait_for_completion: false` 时）或 `timeout`（默认阻塞等待超时时）
 
 **MCP 客户端与 Agent 必须遵守以下 SOP：**
 
-1. **严格禁止在 `timeout` 或 `needs_human_approval` 时盲目重试 `castor_chat`**：
+1. **严格禁止在 `timeout`、`dispatched` 或 `needs_human_approval` 时盲目重试 `castor_chat`**：
    - Gemini 网页端此时往往仍在生成回复、正在执行工具或正在等待审批按钮被点击。再次调用 `castor_chat` 会向同一对话发送**重复的 Prompt** 并扰乱状态机。
-2. **遇到 `status: "timeout"` 时**：
+2. **遇到 `status: "dispatched"` 时（仅 `wait_for_completion: false`）**：
+   - 表示 Prompt 已成功派发至后台标签页并开始执行；仅当后续需要读取该轮结果时，再使用 `castor_inspect({ chat_id, wait_until_idle_sec: 45 })` 回收。
+3. **遇到 `status: "timeout"` 时**：
    - 记录返回的 `chat_id`。
    - 改用 `castor_inspect({ chat_id, wait_until_idle_sec: 45 })` 继续等待当前轮次完成，必要时可再次以 `castor_inspect` 接力，直到返回 `completed` 或 `needs_human_approval`。
-3. **遇到 `status: "needs_human_approval"` 时**：
+4. **遇到 `status: "needs_human_approval"` 时**：
    - 读取 `pending_approval`（`serverName`、`toolName`、`rawText`）与 `url`。
    - 向用户清晰汇报待审批的工具与会话链接，提示用户在浏览器中打开 `url` 手动点击**允许**或**拒绝**。
    - 用户确认已处理后，调用 `castor_inspect({ chat_id, wait_until_idle_sec: 30 })` 获取工具执行后的最终回复。
-4. **遇到 `status: "completed"` 时**：
+5. **遇到 `status: "completed"` 时**：
    - 优先使用 `markdown` 字段；若因页面未渲染复制按钮导致 `markdown` 缺失，回退使用 `preview_text`。
    - 保存 `chat_id`，同一主题的后续追问传入该 `chat_id` 即可保持多轮上下文。
-5. **遇到 `status: "error"` 时**：
+6. **遇到 `status: "error"` 时**：
    - 查看 `error` 字段。若是扩展未连接、Gemini 未登录或网络断流，先通过 `pnpm castor:cli status` 或检查浏览器页面恢复后，再决定用 `castor_inspect` 核实状态或重发。
 
 ---
@@ -325,6 +352,34 @@ curl -s http://127.0.0.1:18961/health
 ### 4.5 休息提醒弹窗自动关闭（Break-Reminder Auto-Dismiss）
 
 长时间连续对话时，Gemini Web 可能弹出“休息一下 / Try a short break”类提示对话框遮挡界面。`packages/extension/src/content/noticeDialog.ts` 会在 FSM 轮询期间自动识别此类对话框（要求匹配休息提醒文案且仅包含“知道了 / Got it”与可选关闭按钮，且绝不包含 `allow` / `approve` / `run` / `delete` 等冲突按钮），安全自动点击关闭，避免阻塞长任务。
+
+---
+
+### 4.6 Unified Tab Orchestrator 生命周期（统一标签页编排）
+
+`packages/extension/src/background/tabPool.ts` 实现了人类与 MCP 统一的标签页编排器，避免多轮并发、浏览器休眠或标签页切换导致的串台与状态丢失：
+
+- **全量接管与 `chrome.storage.session` 持久化**：无论是人工在浏览器打开还是由 MCP 自动拉起的 `gemini.google.com` 标签页，均纳入统一池管理，并将映射与状态持久化至 `chrome.storage.session`，确保 MV3 Service Worker 休眠唤醒后不丢失标签页绑定关系。
+- **Busy Demote / Idle Promote 零丢包切换**：严格遵守 `1-Chat-1-Tab` 隔离；当某标签页正处于生成/工具执行忙碌态时将其降级保留（Busy Demote）而绝不覆盖导航，新任务或空闲切换会提升复用空闲标签页或另开隔离后台页（Idle Promote），确保进行中的流式输出零丢包。
+- **全局单 `chatId` 胜者选举去重（Survivor-Election）**：若同一 `chatId` 因人工重复打开或路由跳转出现在多个标签页，编排器按活跃度/忙碌态进行胜者选举并清理冗余映射，保证全局唯一 `chatId -> tabId` 权威归属。
+- **5 标签页后台池 LRU 上限 + 弹性超载 + 5 分钟 TTL 定时 GC**：
+  - 后台 `Castor Pool` 分组上限默认维护 **`5` 个**标签页（`MAX_BACKGROUND_POOL_TABS = 5`），超出时按 LRU 淘汰最久未使用的空闲页。
+  - 若当前全部后台页均处于忙碌状态，允许**弹性超载**临时放行新开标签页，待轮次空闲后再回收，不阻塞并发任务。
+  - 通过 `chrome.alarms` 周期性执行 **5 分钟（`IDLE_TAB_TTL_MS = 300_000`）TTL GC**，自动关闭长期闲置的后台标签页释放内存。
+- **轮次中意外关闭自动重生（Auto-Respawn）**：若处于活跃轮次（非 `IDLE` / `ERROR`）的标签页被意外关闭，编排器会在短暂延迟（`300ms`）后自动重生恢复（**每轮次限一次**），避免单次误关直接中断长任务。
+- **侧边栏活跃会话自动感知**：自动监听并感知 Gemini 页面侧边栏当前高亮激活的会话变化（`sidebar_discovered` / `switched`），即时同步 `session_observed` 事件给本地 Daemon。
+
+---
+
+### 4.7 Cross-Device Mobile Sync & Stale-Tab Auto-Reload（跨设备同步与陈旧页自动重载）
+
+当你在手机端 Gemini App 或其它设备上继续了某个历史对话时，本地已打开的桌面浏览器标签页与缓存可能处于陈旧状态。Castor 的跨设备同步哨兵会自动弥合这一差距：
+
+- **双触发巡检（Window Focus + 90s 侧边栏低频检查）**：
+  - **窗口聚焦检测**：浏览器窗口重新获得焦点时触发侧边栏增量核对（带 **`15s` 冷却时间** `CROSS_DEVICE_FOCUS_COOLDOWN_MS = 15_000`）。
+  - **低频定时巡检**：后台以 **`90s` 间隔**（`CROSS_DEVICE_POLL_INTERVAL_MS = 90_000`）低频扫描侧边栏活跃会话与顺序变动。
+- **跨设备对话本地持久化**：将手机端/远端新产生或更新的会话标题、URL 与摘要同步写入 `.castor-chats.json` 索引，使 `castor_find_chats` 可即时发现这些对话。
+- **陈旧标签页安全自动重载与缓存失效**：当哨兵检测到侧边栏某会话已在远端更新，而桌面端对应标签页处于陈旧状态且**输入框草稿为空**（避免覆盖用户未发送的输入）时，会自动触发标签页重载并广播 `cache_invalidated` 事件失效旧缓存；如标签页已关闭，Agent 可直接传 `force_refresh: true` 调用 `castor_inspect` 主动拉取最新手机端/云端轮次。
 
 ---
 

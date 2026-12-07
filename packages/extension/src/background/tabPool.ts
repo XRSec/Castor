@@ -1,23 +1,34 @@
 import {
+  AUTO_RESPAWN_DELAY_MS,
   CASTOR_TAB_GROUP_TITLE,
+  IDLE_TAB_TTL_MS,
+  MAX_BACKGROUND_POOL_TABS,
   TurnState,
   buildGeminiAppUrl,
   isGeminiChatRoute,
   parseGeminiUrl,
   type ChatIdAssignedPayload,
   type ChatSummary,
+  type ExtReleaseTabResult,
   type SessionObservedPayload,
   type TurnState as TurnStateType,
 } from "@castor/shared";
+import type { HandoffNavigationResponse } from "../shared/messages.js";
 
 const TAB_LOAD_TIMEOUT_MS = 20000;
 const CONTENT_READY_TIMEOUT_MS = 5000;
+export const TAB_REGISTRY_STORAGE_KEY = [
+  "castor",
+  "tab",
+  "registry",
+  "v1",
+].join("_");
 
-function sleep(ms: number): Promise<void> {
+function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function isPendingChatId(chatId: string | undefined): boolean {
+export function isPendingChatId(chatId: string | undefined): boolean {
   if (!chatId) {
     return true;
   }
@@ -27,6 +38,23 @@ function isPendingChatId(chatId: string | undefined): boolean {
     trimmed === "pending" ||
     trimmed.startsWith("pending:") ||
     trimmed.startsWith("pending-")
+  );
+}
+
+export function isBusyTurnState(state: TurnStateType | undefined): boolean {
+  return (
+    state !== undefined &&
+    state !== TurnState.IDLE &&
+    state !== TurnState.ERROR
+  );
+}
+
+export function isRespawnableTurnState(state: TurnStateType | undefined): boolean {
+  return (
+    state === TurnState.DISPATCHING ||
+    state === TurnState.STREAMING ||
+    state === TurnState.WAITING_APPROVAL ||
+    state === TurnState.EXECUTING_TOOL
   );
 }
 
@@ -41,12 +69,43 @@ function cleanTabTitle(rawTitle: string | undefined): string | undefined {
   return cleaned;
 }
 
+export interface TabRecord {
+  tabId: number;
+  chatId?: string;
+  url: string;
+  accountIndex?: number;
+  state: TurnStateType;
+  lastActiveAt: number;
+  ephemeral: boolean;
+  active?: boolean;
+  pinned?: boolean;
+  title?: string;
+}
+
 export type ChatIdAssignedHandler = (payload: ChatIdAssignedPayload) => void;
 export type SessionObservedHandler = (payload: SessionObservedPayload) => void;
+export type OpenChatsChangedHandler = (openChatIds: string[]) => void;
+
+export interface TabRemovedInfo {
+  tabId: number;
+  chatId?: string;
+  url?: string;
+  state?: TurnStateType;
+  intentional?: boolean;
+}
+
+export type TabRemovedHandler = (info: TabRemovedInfo) => void;
 
 export interface GeminiTabPoolOptions {
   onChatIdAssigned: ChatIdAssignedHandler;
   onSessionObserved?: SessionObservedHandler;
+  onTabRemoved?: TabRemovedHandler;
+  onOpenChatsChanged?: OpenChatsChangedHandler;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  maxBackgroundTabs?: number;
+  idleTtlMs?: number;
+  contentReadyTimeoutMs?: number;
 }
 
 export interface ResolvedTab {
@@ -56,24 +115,178 @@ export interface ResolvedTab {
   accountIndex?: number;
 }
 
+export interface NavigationHandoffRequest {
+  reason: "busy_demote" | "idle_promote" | "sidebar_switch";
+  targetChatId?: string;
+  targetUrl?: string;
+  isNewChat?: boolean;
+  currentChatId?: string;
+  currentUrl: string;
+}
+
+export interface MidTurnRespawnDeps {
+  hasReconcilingTarget: (chatId: string) => boolean;
+  respawnChat: (info: {
+    chatId: string;
+    url: string;
+    removedTabId: number;
+    previousState: TurnStateType;
+  }) => Promise<void>;
+  emitTurnError: (info: {
+    chatId: string;
+    tabId: number;
+    url: string;
+    previousState: TurnStateType;
+    error: string;
+  }) => void;
+  delayMs?: number;
+  schedule?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  cancelSchedule?: (timer: ReturnType<typeof setTimeout>) => void;
+}
+
+/**
+ * Coordinates mid-turn accidental tab close auto-respawn (max 1 respawn per turn).
+ */
+export class MidTurnRespawnController {
+  private readonly autoRespawnedChatIds = new Set<string>();
+  private readonly pendingTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
+  private readonly deps: MidTurnRespawnDeps;
+
+  constructor(deps: MidTurnRespawnDeps) {
+    this.deps = deps;
+  }
+
+  hasRespawned(chatId: string): boolean {
+    return this.autoRespawnedChatIds.has(chatId);
+  }
+
+  clearChat(chatId: string): void {
+    this.autoRespawnedChatIds.delete(chatId);
+    const timer = this.pendingTimers.get(chatId);
+    if (timer !== undefined) {
+      const cancel = this.deps.cancelSchedule ?? clearTimeout;
+      cancel(timer);
+      this.pendingTimers.delete(chatId);
+    }
+  }
+
+  handleUnexpectedActiveTabRemoved(info: {
+    tabId: number;
+    chatId?: string;
+    url?: string;
+    state?: TurnStateType;
+  }): "ignored" | "scheduled" | "errored" {
+    if (!isRespawnableTurnState(info.state)) {
+      return "ignored";
+    }
+    const chatId = info.chatId;
+    const targetUrl = info.url || "https://gemini.google.com/app";
+    if (!chatId || isPendingChatId(chatId)) {
+      if (chatId) {
+        this.deps.emitTurnError({
+          chatId,
+          tabId: info.tabId,
+          url: targetUrl,
+          previousState: info.state!,
+          error: `Gemini tab (${info.tabId}) was closed while turn was active (${info.state})`,
+        });
+      }
+      return "errored";
+    }
+    if (this.deps.hasReconcilingTarget(chatId)) {
+      return "ignored";
+    }
+    if (this.autoRespawnedChatIds.has(chatId)) {
+      this.autoRespawnedChatIds.delete(chatId);
+      this.deps.emitTurnError({
+        chatId,
+        tabId: info.tabId,
+        url: targetUrl,
+        previousState: info.state!,
+        error: `Gemini tab (${info.tabId}) was closed again after mid-turn auto-respawn (${info.state})`,
+      });
+      return "errored";
+    }
+
+    this.autoRespawnedChatIds.add(chatId);
+    const schedule = this.deps.schedule ?? setTimeout;
+    const delayMs = this.deps.delayMs ?? AUTO_RESPAWN_DELAY_MS;
+    const timer = schedule(() => {
+      this.pendingTimers.delete(chatId);
+      void this.deps
+        .respawnChat({
+          chatId,
+          url: info.url || buildGeminiAppUrl({ chatId }),
+          removedTabId: info.tabId,
+          previousState: info.state!,
+        })
+        .catch((err) => {
+          this.autoRespawnedChatIds.delete(chatId);
+          this.deps.emitTurnError({
+            chatId,
+            tabId: info.tabId,
+            url: targetUrl,
+            previousState: info.state!,
+            error: `Mid-turn auto-respawn failed for chat ${chatId}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          });
+        });
+    }, delayMs);
+    this.pendingTimers.set(chatId, timer);
+    return "scheduled";
+  }
+}
+
 export class GeminiTabPool {
+  private readonly tabRecords = new Map<number, TabRecord>();
   private readonly chatIdToTabId = new Map<string, number>();
-  private readonly tabIdToChatId = new Map<number, string>();
   private readonly tabIdToUrl = new Map<number, string>();
-  private readonly tabIdToState = new Map<number, TurnStateType>();
+  private readonly detachedChatsByTab = new Map<number, Set<string>>();
   private readonly managedTabIds = new Set<number>();
   private readonly injectingTabs = new Set<number>();
+  private readonly closingTabIds = new Set<number>();
   private readonly windowGroupQueue = new Map<number, Promise<void>>();
+  private readonly dedupInFlight = new Map<string, Promise<number | undefined>>();
+  private persistQueue: Promise<void> = Promise.resolve();
+  private lastNotifiedOpenChatIdsKey = "";
+
   private readonly onChatIdAssigned: ChatIdAssignedHandler;
   private readonly onSessionObserved?: SessionObservedHandler;
+  private readonly onTabRemoved?: TabRemovedHandler;
+  private readonly onOpenChatsChanged?: OpenChatsChangedHandler;
+  private readonly now: () => number;
+  private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly defaultMaxBackgroundTabs: number;
+  private readonly defaultIdleTtlMs: number;
+  private readonly contentReadyTimeoutMs: number;
+
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(options: ChatIdAssignedHandler | GeminiTabPoolOptions) {
     if (typeof options === "function") {
       this.onChatIdAssigned = options;
+      this.now = () => Date.now();
+      this.sleepFn = defaultSleep;
+      this.defaultMaxBackgroundTabs = MAX_BACKGROUND_POOL_TABS;
+      this.defaultIdleTtlMs = IDLE_TAB_TTL_MS;
+      this.contentReadyTimeoutMs = CONTENT_READY_TIMEOUT_MS;
     } else {
       this.onChatIdAssigned = options.onChatIdAssigned;
       this.onSessionObserved = options.onSessionObserved;
+      this.onTabRemoved = options.onTabRemoved;
+      this.onOpenChatsChanged = options.onOpenChatsChanged;
+      this.now = options.now ?? (() => Date.now());
+      this.sleepFn = options.sleep ?? defaultSleep;
+      this.defaultMaxBackgroundTabs =
+        options.maxBackgroundTabs ?? MAX_BACKGROUND_POOL_TABS;
+      this.defaultIdleTtlMs = options.idleTtlMs ?? IDLE_TAB_TTL_MS;
+      this.contentReadyTimeoutMs =
+        options.contentReadyTimeoutMs ?? CONTENT_READY_TIMEOUT_MS;
     }
   }
 
@@ -81,6 +294,18 @@ export class GeminiTabPool {
     if (this.initialized) {
       return;
     }
+    if (this.initPromise) {
+      return this.initPromise;
+    }
+    this.initPromise = this.runInit();
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
+
+  private async runInit(): Promise<void> {
     this.initialized = true;
 
     chrome.tabs.onCreated.addListener((tab) => {
@@ -91,23 +316,34 @@ export class GeminiTabPool {
       this.handleTabUrlObservation(tab.id, url, {
         knownWindowId: tab.windowId,
         title: tab.title,
+        active: tab.active,
+        pinned: tab.pinned,
       });
     });
 
     chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-      const url = changeInfo.url ?? tab.url;
+      const url = changeInfo.url ?? tab.url ?? tab.pendingUrl;
       if (!url) {
+        if (changeInfo.pinned !== undefined) {
+          const rec = this.tabRecords.get(tabId);
+          if (rec) {
+            rec.pinned = changeInfo.pinned;
+            this.schedulePersist();
+          }
+        }
         return;
       }
       if (
         changeInfo.url !== undefined ||
-        changeInfo.pinned === false ||
+        changeInfo.pinned !== undefined ||
         changeInfo.status === "complete" ||
         !this.tabIdToUrl.has(tabId)
       ) {
         this.handleTabUrlObservation(tabId, url, {
           knownWindowId: tab.windowId,
           title: changeInfo.title ?? tab.title,
+          active: tab.active,
+          pinned: changeInfo.pinned ?? tab.pinned,
         });
       }
       if (
@@ -129,16 +365,281 @@ export class GeminiTabPool {
           this.handleTabUrlObservation(tabId, tab.url, {
             knownWindowId: attachInfo.newWindowId,
             title: tab.title,
+            active: tab.active,
+            pinned: tab.pinned,
           });
         })
         .catch(() => {});
     });
 
-    chrome.tabs.onRemoved.addListener((tabId) => {
-      this.unregisterTab(tabId);
+    chrome.tabs.onActivated?.addListener((activeInfo) => {
+      void this.handleTabActivated(activeInfo);
     });
 
-    await this.syncExistingTabs();
+    chrome.tabs.onRemoved.addListener((tabId) => {
+      const intentional = this.closingTabIds.delete(tabId);
+      const record = this.tabRecords.get(tabId);
+      const url = record?.url ?? this.tabIdToUrl.get(tabId);
+      const removedInfo: TabRemovedInfo = {
+        tabId,
+        ...(record?.chatId !== undefined ? { chatId: record.chatId } : {}),
+        ...(url !== undefined ? { url } : {}),
+        ...(record?.state !== undefined ? { state: record.state } : {}),
+        intentional,
+      };
+      this.unregisterTab(tabId);
+      this.onTabRemoved?.(removedInfo);
+    });
+
+    await this.restoreAndReconcileRegistry();
+  }
+
+  private async handleTabActivated(
+    activeInfo: chrome.tabs.TabActiveInfo,
+  ): Promise<void> {
+    const activatedTab = await chrome.tabs
+      .get(activeInfo.tabId)
+      .catch(() => null);
+
+    // Update active flags for tabs in the same window (query live window tabs if possible).
+    let sameWindowTabIds: Set<number> | null = null;
+    if (chrome.tabs?.query && activeInfo.windowId !== undefined) {
+      const windowTabs = await chrome.tabs
+        .query({ windowId: activeInfo.windowId })
+        .catch(() => [] as chrome.tabs.Tab[]);
+      if (windowTabs.length > 0) {
+        sameWindowTabIds = new Set(
+          windowTabs.map((t) => t.id).filter((id): id is number => id !== undefined),
+        );
+      }
+    }
+
+    const nowTs = this.now();
+    for (const rec of this.tabRecords.values()) {
+      if (rec.tabId === activeInfo.tabId) {
+        rec.active = true;
+        rec.lastActiveAt = nowTs;
+      } else if (!sameWindowTabIds || sameWindowTabIds.has(rec.tabId)) {
+        rec.active = false;
+      }
+    }
+
+    if (activatedTab?.url && parseGeminiUrl(activatedTab.url).isGemini) {
+      this.handleTabUrlObservation(activeInfo.tabId, activatedTab.url, {
+        knownWindowId: activatedTab.windowId,
+        title: activatedTab.title,
+        active: true,
+        pinned: activatedTab.pinned,
+      });
+      // Preserve current browser tab group membership on tab switch (never kick active tabs out of their group).
+    }
+
+    this.schedulePersist();
+  }
+
+  private async restoreAndReconcileRegistry(): Promise<void> {
+    const persisted = await this.loadPersistedRegistry();
+    const persistedByTabId = new Map<number, TabRecord>();
+    for (const item of persisted) {
+      if (typeof item.tabId === "number") {
+        persistedByTabId.set(item.tabId, item);
+      }
+    }
+
+    const tabs = await chrome.tabs
+      .query({ url: "https://gemini.google.com/*" })
+      .catch(() => [] as chrome.tabs.Tab[]);
+
+    const liveTabIds = new Set<number>();
+    const groupTabIds = await this.queryCastorPoolTabIds();
+
+    for (const tab of tabs) {
+      if (tab.id === undefined) {
+        continue;
+      }
+      const rawUrl = tab.url ?? tab.pendingUrl;
+      if (!rawUrl) {
+        continue;
+      }
+      const parsed = parseGeminiUrl(rawUrl);
+      if (!parsed.isGemini) {
+        continue;
+      }
+      liveTabIds.add(tab.id);
+
+      const saved = persistedByTabId.get(tab.id);
+      if (!isGeminiChatRoute(parsed.route)) {
+        this.tabIdToUrl.set(tab.id, parsed.canonicalUrl);
+        continue;
+      }
+
+      const resolvedChatId =
+        parsed.chatId ??
+        (saved?.chatId && isPendingChatId(saved.chatId)
+          ? saved.chatId
+          : undefined) ??
+        `pending:${tab.id}`;
+
+      const sameChat =
+        !saved?.chatId ||
+        !parsed.chatId ||
+        saved.chatId === parsed.chatId ||
+        isPendingChatId(saved.chatId);
+
+      const record: TabRecord = {
+        tabId: tab.id,
+        chatId: resolvedChatId,
+        url: parsed.canonicalUrl,
+        ...(parsed.accountIndex !== undefined
+          ? { accountIndex: parsed.accountIndex }
+          : saved?.accountIndex !== undefined
+            ? { accountIndex: saved.accountIndex }
+            : {}),
+        state: sameChat && saved?.state ? saved.state : TurnState.IDLE,
+        lastActiveAt:
+          sameChat && typeof saved?.lastActiveAt === "number"
+            ? saved.lastActiveAt
+            : this.now(),
+        ephemeral: sameChat ? Boolean(saved?.ephemeral) : false,
+        active: Boolean(tab.active),
+        pinned: Boolean(tab.pinned),
+        ...(cleanTabTitle(tab.title) ?? saved?.title
+          ? { title: cleanTabTitle(tab.title) ?? saved?.title }
+          : {}),
+      };
+
+      this.tabRecords.set(tab.id, record);
+      this.tabIdToUrl.set(tab.id, record.url);
+      if (!isPendingChatId(resolvedChatId)) {
+        this.chatIdToTabId.set(resolvedChatId, tab.id);
+      } else {
+        this.chatIdToTabId.set(resolvedChatId, tab.id);
+      }
+
+      if (groupTabIds.has(tab.id)) {
+        this.managedTabIds.add(tab.id);
+      }
+      void this.ensureNoDiscard(tab.id);
+      if (!record.active && !record.pinned) {
+        void this.ensureTabInCastorPoolGroup(tab.id, tab.windowId, {
+          collapse: true,
+        });
+      }
+      if (!tab.discarded && tab.status === "complete") {
+        void this.ensureContentScriptIfLoaded(tab.id);
+      }
+      if (parsed.chatId) {
+        this.onSessionObserved?.({
+          chatId: parsed.chatId,
+          tabId: tab.id,
+          url: record.url,
+          ...(record.title ? { title: record.title } : {}),
+          state: record.state,
+          reason: "discovered",
+        });
+      }
+    }
+
+    // Prune dead/orphan entries that were in storage but no longer live Gemini tabs.
+    for (const tabId of Array.from(this.tabRecords.keys())) {
+      if (!liveTabIds.has(tabId)) {
+        this.unregisterTab(tabId, { skipPersist: true });
+      }
+    }
+
+    // Deduplicate any duplicate real chatIds discovered on startup.
+    const chatCounts = new Map<string, number>();
+    for (const rec of this.tabRecords.values()) {
+      if (rec.chatId && !isPendingChatId(rec.chatId)) {
+        chatCounts.set(rec.chatId, (chatCounts.get(rec.chatId) ?? 0) + 1);
+      }
+    }
+    for (const [chatId, count] of chatCounts.entries()) {
+      if (count > 1) {
+        await this.deduplicateChatId(chatId);
+      }
+    }
+
+    this.notifyOpenChatsIfChanged();
+    await this.persistRegistry();
+  }
+
+  private async queryCastorPoolTabIds(): Promise<Set<number>> {
+    const result = new Set<number>();
+    try {
+      if (
+        typeof chrome === "undefined" ||
+        !chrome.tabGroups?.query ||
+        !chrome.tabs?.query
+      ) {
+        return result;
+      }
+      const groups = await chrome.tabGroups
+        .query({ title: CASTOR_TAB_GROUP_TITLE })
+        .catch(() => [] as chrome.tabGroups.TabGroup[]);
+      for (const group of groups) {
+        const tabs = await chrome.tabs
+          .query({ groupId: group.id })
+          .catch(() => [] as chrome.tabs.Tab[]);
+        for (const tab of tabs) {
+          if (tab.id !== undefined) {
+            result.add(tab.id);
+          }
+        }
+      }
+    } catch {
+      // Ignore in restricted/test environments.
+    }
+    return result;
+  }
+
+  private async loadPersistedRegistry(): Promise<TabRecord[]> {
+    try {
+      if (typeof chrome === "undefined" || !chrome.storage?.session?.get) {
+        return [];
+      }
+      const raw = await chrome.storage.session.get(TAB_REGISTRY_STORAGE_KEY);
+      const value = raw?.[TAB_REGISTRY_STORAGE_KEY];
+      if (!Array.isArray(value)) {
+        return [];
+      }
+      return value.filter(
+        (entry): entry is TabRecord =>
+          Boolean(entry) &&
+          typeof entry === "object" &&
+          typeof (entry as TabRecord).tabId === "number" &&
+          typeof (entry as TabRecord).url === "string",
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  async persistRegistry(): Promise<void> {
+    const snapshot = Array.from(this.tabRecords.values()).map((r) => ({ ...r }));
+    const next = this.persistQueue
+      .catch(() => {})
+      .then(async () => {
+        try {
+          if (
+            typeof chrome === "undefined" ||
+            !chrome.storage?.session?.set
+          ) {
+            return;
+          }
+          await chrome.storage.session.set({
+            [TAB_REGISTRY_STORAGE_KEY]: snapshot,
+          });
+        } catch {
+          // Ignore storage write failures.
+        }
+      });
+    this.persistQueue = next;
+    await next;
+  }
+
+  private schedulePersist(): void {
+    void this.persistRegistry();
   }
 
   async syncExistingTabs(): Promise<void> {
@@ -146,26 +647,58 @@ export class GeminiTabPool {
       .query({ url: "https://gemini.google.com/*" })
       .catch(() => [] as chrome.tabs.Tab[]);
 
+    const liveIds = new Set<number>();
     for (const tab of tabs) {
-      if (tab.id !== undefined && tab.url) {
-        this.handleTabUrlObservation(tab.id, tab.url, {
+      const url = tab.url ?? tab.pendingUrl;
+      if (tab.id !== undefined && url) {
+        liveIds.add(tab.id);
+        this.handleTabUrlObservation(tab.id, url, {
           knownWindowId: tab.windowId,
           title: tab.title,
           reportExisting: true,
+          active: tab.active,
+          pinned: tab.pinned,
         });
         if (!tab.discarded && tab.status === "complete") {
           void this.ensureContentScriptIfLoaded(tab.id);
         }
       }
     }
+
+    for (const tabId of Array.from(this.tabRecords.keys())) {
+      if (!liveIds.has(tabId)) {
+        this.unregisterTab(tabId);
+      }
+    }
   }
 
   setTabState(tabId: number, state: TurnStateType): void {
-    this.tabIdToState.set(tabId, state);
+    const record = this.tabRecords.get(tabId);
+    const prevState = record?.state ?? TurnState.IDLE;
+    if (record) {
+      record.state = state;
+      record.lastActiveAt = this.now();
+    } else {
+      const url = this.tabIdToUrl.get(tabId);
+      if (url) {
+        this.tabRecords.set(tabId, {
+          tabId,
+          url,
+          state,
+          lastActiveAt: this.now(),
+          ephemeral: false,
+        });
+      }
+    }
+    this.schedulePersist();
+
+    if (state === TurnState.IDLE && prevState !== TurnState.IDLE) {
+      void this.enforcePoolCapacity();
+    }
   }
 
   getTabState(tabId: number): TurnStateType {
-    return this.tabIdToState.get(tabId) ?? TurnState.IDLE;
+    return this.tabRecords.get(tabId)?.state ?? TurnState.IDLE;
   }
 
   isTabIdle(tabId: number): boolean {
@@ -173,11 +706,505 @@ export class GeminiTabPool {
   }
 
   getActiveTabCount(): number {
-    return this.tabIdToUrl.size;
+    return this.tabRecords.size > 0
+      ? this.tabRecords.size
+      : this.tabIdToUrl.size;
   }
 
   getChatIdForTab(tabId: number): string | undefined {
-    return this.tabIdToChatId.get(tabId);
+    return this.tabRecords.get(tabId)?.chatId;
+  }
+
+  getTabIdForChat(chatId: string): number | undefined {
+    const direct = this.chatIdToTabId.get(chatId);
+    if (direct !== undefined && this.tabRecords.has(direct)) {
+      return direct;
+    }
+    for (const rec of this.tabRecords.values()) {
+      if (rec.chatId === chatId) {
+        return rec.tabId;
+      }
+    }
+    return undefined;
+  }
+
+  getTabUrl(tabId: number): string | undefined {
+    return this.tabRecords.get(tabId)?.url ?? this.tabIdToUrl.get(tabId);
+  }
+
+  getTabRecord(tabId: number): TabRecord | undefined {
+    const rec = this.tabRecords.get(tabId);
+    return rec ? { ...rec } : undefined;
+  }
+
+  listTabRecords(): TabRecord[] {
+    return Array.from(this.tabRecords.values()).map((r) => ({ ...r }));
+  }
+
+  getOpenChatIds(): string[] {
+    const ids = new Set<string>();
+    for (const rec of this.tabRecords.values()) {
+      if (rec.chatId && !isPendingChatId(rec.chatId)) {
+        ids.add(rec.chatId);
+      }
+    }
+    return Array.from(ids).sort();
+  }
+
+  setTabEphemeral(tabId: number, ephemeral: boolean): void {
+    const rec = this.tabRecords.get(tabId);
+    if (rec) {
+      rec.ephemeral = ephemeral;
+      this.schedulePersist();
+    }
+  }
+
+  isTabEphemeral(tabId: number): boolean {
+    return this.tabRecords.get(tabId)?.ephemeral ?? false;
+  }
+
+  async releaseEphemeralTab(
+    tabId: number,
+  ): Promise<{ closed: boolean; reason?: string }> {
+    const record = this.tabRecords.get(tabId);
+    if (!record) {
+      return { closed: false, reason: `Tab ${tabId} is not registered` };
+    }
+    if (!record.ephemeral) {
+      return { closed: false, reason: `Tab ${tabId} is not ephemeral` };
+    }
+
+    let isActive = Boolean(record.active);
+    try {
+      const liveTab = await chrome.tabs.get(tabId);
+      if (liveTab.active) {
+        isActive = true;
+      }
+    } catch {
+      this.unregisterTab(tabId);
+      return { closed: false, reason: `Tab ${tabId} no longer exists` };
+    }
+
+    if (isActive) {
+      return {
+        closed: false,
+        reason: `Tab ${tabId} is currently active in foreground`,
+      };
+    }
+
+    await this.closeTabSilently(tabId);
+    return { closed: true };
+  }
+
+  async releaseTab(options: {
+    chatId?: string;
+    tabId?: number;
+    onlyIfEphemeral?: boolean;
+  }): Promise<ExtReleaseTabResult> {
+    await this.init();
+    const targetTabId =
+      options.tabId ??
+      (options.chatId ? this.getTabIdForChat(options.chatId) : undefined);
+
+    if (targetTabId === undefined) {
+      return { closed: false, reason: "No matching open tab found" };
+    }
+
+    if (options.onlyIfEphemeral) {
+      return this.releaseEphemeralTab(targetTabId);
+    }
+
+    const record = this.tabRecords.get(targetTabId);
+    let isActive = Boolean(record?.active);
+    try {
+      const liveTab = await chrome.tabs.get(targetTabId);
+      if (liveTab.active) {
+        isActive = true;
+      }
+    } catch {
+      this.unregisterTab(targetTabId);
+      return { closed: false, reason: `Tab ${targetTabId} no longer exists` };
+    }
+
+    if (isActive) {
+      return {
+        closed: false,
+        reason: `Tab ${targetTabId} is currently active in foreground`,
+      };
+    }
+
+    await this.closeTabSilently(targetTabId);
+    return { closed: true };
+  }
+
+  wasChatDetachedFromTab(tabId: number, chatId: string): boolean {
+    return this.detachedChatsByTab.get(tabId)?.has(chatId) ?? false;
+  }
+
+  detachChatFromTab(tabId: number, chatId: string): void {
+    if (this.chatIdToTabId.get(chatId) === tabId) {
+      this.chatIdToTabId.delete(chatId);
+    }
+    const rec = this.tabRecords.get(tabId);
+    if (rec) {
+      if (rec.chatId === chatId) {
+        delete rec.chatId;
+      }
+      rec.state = TurnState.IDLE;
+      rec.lastActiveAt = this.now();
+    }
+    if (chatId && !isPendingChatId(chatId)) {
+      this.markChatDetachedFromTab(tabId, chatId);
+    }
+    this.notifyOpenChatsIfChanged();
+    this.schedulePersist();
+  }
+
+  private getBackgroundPoolRecords(): TabRecord[] {
+    const out: TabRecord[] = [];
+    for (const rec of this.tabRecords.values()) {
+      if (!rec.active && !rec.pinned) {
+        out.push(rec);
+      }
+    }
+    return out;
+  }
+
+  private findLruIdleBackgroundTab(excludeTabId?: number): TabRecord | null {
+    const candidates = this.getBackgroundPoolRecords()
+      .filter(
+        (rec) =>
+          rec.tabId !== excludeTabId && rec.state === TurnState.IDLE,
+      )
+      .sort((a, b) => a.lastActiveAt - b.lastActiveAt || a.tabId - b.tabId);
+    return candidates[0] ?? null;
+  }
+
+  /**
+   * Enforces the background tab pool LRU cap without killing any non-IDLE (busy) tabs.
+   */
+  async enforcePoolCapacity(
+    maxBackgroundTabs = this.defaultMaxBackgroundTabs,
+  ): Promise<number[]> {
+    const bgTabs = this.getBackgroundPoolRecords();
+    if (bgTabs.length <= maxBackgroundTabs) {
+      return [];
+    }
+
+    const idleCandidates = bgTabs
+      .filter((rec) => rec.state === TurnState.IDLE)
+      .sort((a, b) => a.lastActiveAt - b.lastActiveAt || a.tabId - b.tabId);
+
+    const closed: number[] = [];
+    let remainingBg = bgTabs.length;
+
+    for (const victim of idleCandidates) {
+      if (remainingBg <= maxBackgroundTabs) {
+        break;
+      }
+      await this.closeTabSilently(victim.tabId);
+      closed.push(victim.tabId);
+      remainingBg -= 1;
+    }
+
+    return closed;
+  }
+
+  /**
+   * Closes idle background tabs exceeding ttlMs; exempts active and pinned tabs.
+   */
+  async runIdleTtlGc(
+    nowTs = this.now(),
+    ttlMs = this.defaultIdleTtlMs,
+  ): Promise<number[]> {
+    const closed: number[] = [];
+    const records = Array.from(this.tabRecords.values());
+    for (const rec of records) {
+      if (
+        rec.state === TurnState.IDLE &&
+        !rec.active &&
+        !rec.pinned &&
+        nowTs - rec.lastActiveAt > ttlMs
+      ) {
+        await this.closeTabSilently(rec.tabId);
+        closed.push(rec.tabId);
+      }
+    }
+    return closed;
+  }
+
+  /**
+   * Global single-chatId Survivor Election: ensures at most one tab holds a real chatId.
+   */
+  async deduplicateChatId(
+    chatId: string,
+    preferredTabId?: number,
+  ): Promise<number | undefined> {
+    if (isPendingChatId(chatId)) {
+      return undefined;
+    }
+    const existingInFlight = this.dedupInFlight.get(chatId);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+
+    const run = this.deduplicateChatIdInternal(chatId, preferredTabId);
+    this.dedupInFlight.set(chatId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.dedupInFlight.get(chatId) === run) {
+        this.dedupInFlight.delete(chatId);
+      }
+    }
+  }
+
+  private async deduplicateChatIdInternal(
+    chatId: string,
+    preferredTabId?: number,
+  ): Promise<number | undefined> {
+    const matches = Array.from(this.tabRecords.values()).filter(
+      (rec) => rec.chatId === chatId,
+    );
+    if (matches.length === 0) {
+      return undefined;
+    }
+    if (matches.length === 1) {
+      this.chatIdToTabId.set(chatId, matches[0]!.tabId);
+      return matches[0]!.tabId;
+    }
+
+    // Refresh active status from live Chrome tabs when available.
+    for (const rec of matches) {
+      try {
+        const live = await chrome.tabs.get(rec.tabId);
+        rec.active = Boolean(live.active);
+        rec.pinned = Boolean(live.pinned);
+      } catch {
+        // Use cached flags if tab lookup fails.
+      }
+    }
+
+    const sorted = [...matches].sort((a, b) => {
+      const aBusy = isBusyTurnState(a.state) ? 1 : 0;
+      const bBusy = isBusyTurnState(b.state) ? 1 : 0;
+      if (aBusy !== bBusy) {
+        return bBusy - aBusy;
+      }
+      const aActive = a.active ? 1 : 0;
+      const bActive = b.active ? 1 : 0;
+      if (aActive !== bActive) {
+        return bActive - aActive;
+      }
+      if (a.lastActiveAt !== b.lastActiveAt) {
+        return b.lastActiveAt - a.lastActiveAt;
+      }
+      const aPref = a.tabId === preferredTabId ? 1 : 0;
+      const bPref = b.tabId === preferredTabId ? 1 : 0;
+      if (aPref !== bPref) {
+        return bPref - aPref;
+      }
+      return b.tabId - a.tabId;
+    });
+
+    const survivor = sorted[0]!;
+    const duplicates = sorted.slice(1);
+    const hadActiveDuplicate = duplicates.some((d) => Boolean(d.active));
+
+    for (const dup of duplicates) {
+      await this.closeTabSilently(dup.tabId);
+    }
+
+    // If a duplicate IDLE tab was focused by user while survivor is an active stream tab, focus survivor!
+    if (hadActiveDuplicate && !survivor.active) {
+      await this.activateTabAndFocusWindow(survivor.tabId);
+      survivor.active = true;
+      survivor.lastActiveAt = this.now();
+    }
+
+    this.chatIdToTabId.set(chatId, survivor.tabId);
+    this.notifyOpenChatsIfChanged();
+    this.schedulePersist();
+    return survivor.tabId;
+  }
+
+  /**
+   * Handles Demote & Promote seamless tab handoff triggered by content script clicks/shortcuts.
+   */
+  async handleNavigationHandoff(
+    sourceTabId: number,
+    request: NavigationHandoffRequest,
+  ): Promise<HandoffNavigationResponse> {
+    await this.init();
+
+    const sourceTabInfo = await chrome.tabs
+      .get(sourceTabId)
+      .catch(() => null);
+    const sourceWindowId = sourceTabInfo?.windowId;
+    const sourceGroupId =
+      sourceTabInfo?.groupId !== undefined && sourceTabInfo.groupId >= 0
+        ? sourceTabInfo.groupId
+        : undefined;
+    const sourceRecord = this.tabRecords.get(sourceTabId);
+    const nowTs = this.now();
+
+    const parsedCurrent = parseGeminiUrl(request.currentUrl);
+    const parsedTarget = request.targetUrl
+      ? parseGeminiUrl(request.targetUrl)
+      : null;
+    const accountIndex =
+      sourceRecord?.accountIndex ??
+      parsedCurrent.accountIndex ??
+      parsedTarget?.accountIndex;
+
+    if (
+      !request.isNewChat &&
+      request.targetChatId &&
+      request.targetChatId === (sourceRecord?.chatId ?? request.currentChatId)
+    ) {
+      return { ok: true, action: "noop", targetTabId: sourceTabId };
+    }
+
+    // Step 1: If targetChatId already exists in an open tab, switch to that tab (preserving its browser group).
+    if (!request.isNewChat && request.targetChatId) {
+      let existingTargetId = this.getTabIdForChat(request.targetChatId);
+      if (existingTargetId === undefined) {
+        await this.syncExistingTabs();
+        existingTargetId = this.getTabIdForChat(request.targetChatId);
+      }
+
+      if (existingTargetId !== undefined && existingTargetId !== sourceTabId) {
+        const targetTab = await chrome.tabs
+          .get(existingTargetId)
+          .catch(() => null);
+        if (targetTab) {
+          await this.ensureNoDiscard(existingTargetId);
+          await this.activateTabAndFocusWindow(
+            existingTargetId,
+            sourceWindowId,
+          );
+          this.markOnlyTabActive(existingTargetId, sourceTabId, nowTs);
+
+          if (sourceRecord) {
+            sourceRecord.active = false;
+            sourceRecord.lastActiveAt = nowTs;
+          }
+          this.schedulePersist();
+          return {
+            ok: true,
+            action: "promoted",
+            targetTabId: existingTargetId,
+          };
+        }
+        this.unregisterTab(existingTargetId);
+      } else if (existingTargetId === sourceTabId) {
+        return { ok: true, action: "noop", targetTabId: sourceTabId };
+      }
+    }
+
+    // Step 2: Target chat does not exist in any open tab (or user clicked New Chat) -> open a new foreground tab.
+    const resolvedTargetUrl =
+      request.isNewChat || !request.targetUrl
+        ? buildGeminiAppUrl({
+            ...(accountIndex !== undefined ? { accountIndex } : {}),
+          })
+        : request.targetUrl;
+
+    const created = await chrome.tabs.create({
+      url: resolvedTargetUrl,
+      active: true,
+      ...(sourceWindowId !== undefined ? { windowId: sourceWindowId } : {}),
+      ...(sourceTabInfo && typeof sourceTabInfo.index === "number"
+        ? { index: sourceTabInfo.index + 1 }
+        : {}),
+    });
+    if (created.id === undefined) {
+      return { ok: false, error: "Failed to create foreground Gemini tab" };
+    }
+    const newTabId = created.id;
+    const newChatId =
+      !request.isNewChat && request.targetChatId
+        ? request.targetChatId
+        : `pending:${newTabId}`;
+
+    this.tabRecords.set(newTabId, {
+      tabId: newTabId,
+      chatId: newChatId,
+      url: resolvedTargetUrl,
+      ...(accountIndex !== undefined ? { accountIndex } : {}),
+      state: TurnState.IDLE,
+      lastActiveAt: nowTs,
+      ephemeral: false,
+      active: true,
+      pinned: false,
+    });
+    this.tabIdToUrl.set(newTabId, resolvedTargetUrl);
+    if (!isPendingChatId(newChatId)) {
+      this.chatIdToTabId.set(newChatId, newTabId);
+    }
+
+    this.markOnlyTabActive(newTabId, sourceTabId, nowTs);
+    if (sourceRecord) {
+      sourceRecord.active = false;
+      sourceRecord.lastActiveAt = nowTs;
+    }
+    await this.ensureNoDiscard(newTabId);
+
+    // Keep the newly opened tab inside the same browser group as the source tab (if any).
+    if (sourceGroupId !== undefined && typeof chrome !== "undefined" && chrome.tabs?.group) {
+      await chrome.tabs
+        .group({ groupId: sourceGroupId, tabIds: [newTabId] })
+        .catch(() => {});
+    }
+
+    this.notifyOpenChatsIfChanged();
+    this.schedulePersist();
+    return { ok: true, action: "opened_new", targetTabId: newTabId };
+  }
+
+  private async activateTabAndFocusWindow(
+    tabId: number,
+    sourceWindowId?: number,
+  ): Promise<void> {
+    const targetTab = await chrome.tabs.get(tabId).catch(() => null);
+    if (
+      targetTab?.groupId !== undefined &&
+      targetTab.groupId >= 0 &&
+      typeof chrome !== "undefined" &&
+      chrome.tabGroups?.update
+    ) {
+      await chrome.tabGroups
+        .update(targetTab.groupId, { collapsed: false })
+        .catch(() => {});
+    }
+    await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+    if (
+      targetTab?.windowId !== undefined &&
+      targetTab.windowId !== sourceWindowId &&
+      typeof chrome !== "undefined" &&
+      chrome.windows?.update
+    ) {
+      await chrome.windows
+        .update(targetTab.windowId, { focused: true })
+        .catch(() => {});
+    }
+  }
+
+  private markOnlyTabActive(
+    activeTabId: number,
+    demotedTabId: number,
+    nowTs: number,
+  ): void {
+    const activeRec = this.tabRecords.get(activeTabId);
+    if (activeRec) {
+      activeRec.active = true;
+      activeRec.lastActiveAt = nowTs;
+    }
+    const demotedRec = this.tabRecords.get(demotedTabId);
+    if (demotedRec) {
+      demotedRec.active = false;
+      demotedRec.lastActiveAt = nowTs;
+    }
   }
 
   async listOpenChats(): Promise<ChatSummary[]> {
@@ -196,15 +1223,53 @@ export class GeminiTabPool {
         continue;
       }
       const chatId = parsed.chatId ?? `pending:${tab.id}`;
+      const state = this.getTabState(tab.id);
       summaries.push({
         chatId,
         title: tab.title?.trim() || `Gemini Chat (${chatId})`,
         url: parsed.canonicalUrl,
         tabId: tab.id,
         isOpenTab: true,
+        status: state,
       });
     }
     return summaries;
+  }
+
+  async openBackgroundTabForChat(
+    chatId: string,
+    accountIndex?: number,
+  ): Promise<ResolvedTab> {
+    await this.init();
+    const existingTabId = this.getTabIdForChat(chatId);
+    if (existingTabId !== undefined) {
+      const verified = await this.verifyGeminiTab(existingTabId);
+      if (verified && verified.chatId === chatId) {
+        this.managedTabIds.add(verified.tabId);
+        await this.ensureNoDiscard(verified.tabId);
+        if (!this.tabRecords.get(verified.tabId)?.active) {
+          await this.ensureTabInCastorPoolGroup(verified.tabId, undefined, {
+            collapse: true,
+          });
+        }
+        await this.ensureContentScriptReady(verified.tabId);
+        return verified;
+      }
+    }
+    return this.resolveOrOpenTab({ chatId, accountIndex });
+  }
+
+  async reloadTabAndWaitReady(tabId: number): Promise<void> {
+    await this.ensureNoDiscard(tabId);
+    await this.disarmBeforeUnloadForTab(tabId);
+    await chrome.tabs.reload(tabId);
+    await this.waitForTabLoad(tabId);
+    await this.ensureContentScriptReady(tabId);
+    const rec = this.tabRecords.get(tabId);
+    if (rec) {
+      rec.lastActiveAt = this.now();
+      this.schedulePersist();
+    }
   }
 
   async resolveOrOpenTab(options: {
@@ -220,7 +1285,7 @@ export class GeminiTabPool {
       const newChatUrl = buildGeminiAppUrl({
         accountIndex: options.accountIndex,
       });
-      return this.createAndPrepareTab(newChatUrl);
+      return this.openOrReuseBackgroundTab(newChatUrl);
     }
 
     if (options.tabId !== undefined) {
@@ -231,11 +1296,7 @@ export class GeminiTabPool {
 
       // Never reuse or navigate a tab bound to a different chatId or a non-IDLE tab.
       if (options.chatId && existing.chatId !== options.chatId) {
-        if (!this.isTabIdle(existing.tabId)) {
-          // Fall through to resolve/create dedicated tab for options.chatId.
-        } else {
-          // Even if IDLE, enforce 1-Chat-1-Tab isolation by resolving/opening target chatId's own tab.
-        }
+        // Enforce 1-Chat-1-Tab isolation by resolving/opening target chatId's own tab.
       } else {
         if (!this.isTabIdle(existing.tabId)) {
           throw new Error(
@@ -243,15 +1304,20 @@ export class GeminiTabPool {
           );
         }
         this.managedTabIds.add(existing.tabId);
+        this.touchRecord(existing.tabId);
         await this.ensureNoDiscard(existing.tabId);
-        await this.ensureTabInCastorPoolGroup(existing.tabId);
+        if (!this.tabRecords.get(existing.tabId)?.active) {
+          await this.ensureTabInCastorPoolGroup(existing.tabId, undefined, {
+            collapse: true,
+          });
+        }
         await this.ensureContentScriptReady(existing.tabId);
         return existing;
       }
     }
 
     if (options.chatId) {
-      const mappedTabId = this.chatIdToTabId.get(options.chatId);
+      const mappedTabId = this.getTabIdForChat(options.chatId);
       if (mappedTabId !== undefined) {
         const verified = await this.verifyGeminiTab(mappedTabId);
         if (verified && verified.chatId === options.chatId) {
@@ -261,8 +1327,13 @@ export class GeminiTabPool {
             );
           }
           this.managedTabIds.add(verified.tabId);
+          this.touchRecord(verified.tabId);
           await this.ensureNoDiscard(verified.tabId);
-          await this.ensureTabInCastorPoolGroup(verified.tabId);
+          if (!this.tabRecords.get(verified.tabId)?.active) {
+            await this.ensureTabInCastorPoolGroup(verified.tabId, undefined, {
+              collapse: true,
+            });
+          }
           await this.ensureContentScriptReady(verified.tabId);
           return verified;
         }
@@ -270,7 +1341,7 @@ export class GeminiTabPool {
 
       // Scan open tabs in case a matching chatId was opened manually.
       await this.syncExistingTabs();
-      const rescannedTabId = this.chatIdToTabId.get(options.chatId);
+      const rescannedTabId = this.getTabIdForChat(options.chatId);
       if (rescannedTabId !== undefined) {
         const verified = await this.verifyGeminiTab(rescannedTabId);
         if (verified && verified.chatId === options.chatId) {
@@ -280,8 +1351,13 @@ export class GeminiTabPool {
             );
           }
           this.managedTabIds.add(verified.tabId);
+          this.touchRecord(verified.tabId);
           await this.ensureNoDiscard(verified.tabId);
-          await this.ensureTabInCastorPoolGroup(verified.tabId);
+          if (!this.tabRecords.get(verified.tabId)?.active) {
+            await this.ensureTabInCastorPoolGroup(verified.tabId, undefined, {
+              collapse: true,
+            });
+          }
           await this.ensureContentScriptReady(verified.tabId);
           return verified;
         }
@@ -291,14 +1367,81 @@ export class GeminiTabPool {
         chatId: options.chatId,
         accountIndex: options.accountIndex,
       });
-      return this.createAndPrepareTab(targetUrl, options.chatId);
+      return this.openOrReuseBackgroundTab(targetUrl, options.chatId);
     }
 
     // New chat flow (never hijack any existing chat tab)
     const newChatUrl = buildGeminiAppUrl({
       accountIndex: options.accountIndex,
     });
-    return this.createAndPrepareTab(newChatUrl);
+    return this.openOrReuseBackgroundTab(newChatUrl);
+  }
+
+  private async openOrReuseBackgroundTab(
+    targetUrl: string,
+    expectedChatId?: string,
+  ): Promise<ResolvedTab> {
+    const bgTabs = this.getBackgroundPoolRecords();
+    if (bgTabs.length >= this.defaultMaxBackgroundTabs) {
+      const victim = this.findLruIdleBackgroundTab();
+      if (victim) {
+        return this.reuseBackgroundTab(victim.tabId, targetUrl, expectedChatId);
+      }
+    }
+    return this.createAndPrepareTab(targetUrl, expectedChatId);
+  }
+
+  private async reuseBackgroundTab(
+    tabId: number,
+    targetUrl: string,
+    expectedChatId?: string,
+  ): Promise<ResolvedTab> {
+    const rec = this.tabRecords.get(tabId);
+    const oldChatId = rec?.chatId;
+    if (oldChatId) {
+      if (this.chatIdToTabId.get(oldChatId) === tabId) {
+        this.chatIdToTabId.delete(oldChatId);
+      }
+      if (!isPendingChatId(oldChatId)) {
+        this.markChatDetachedFromTab(tabId, oldChatId);
+      }
+    }
+    if (rec) {
+      rec.chatId = expectedChatId ?? `pending:${tabId}`;
+      rec.url = targetUrl;
+      rec.state = TurnState.IDLE;
+      rec.ephemeral = false;
+      rec.lastActiveAt = this.now();
+      delete rec.title;
+    }
+
+    this.managedTabIds.add(tabId);
+    await this.ensureNoDiscard(tabId);
+    await this.ensureTabInCastorPoolGroup(tabId, undefined, { collapse: true });
+    await chrome.tabs.update(tabId, { url: targetUrl });
+    await this.waitForTabLoad(tabId);
+    await this.ensureContentScriptReady(tabId);
+
+    const latestTab = await chrome.tabs.get(tabId);
+    const currentUrl = latestTab.url ?? targetUrl;
+    const parsed = parseGeminiUrl(currentUrl);
+    const resolvedChatId =
+      parsed.chatId ?? expectedChatId ?? `pending:${tabId}`;
+
+    this.registerMapping(tabId, resolvedChatId, parsed.canonicalUrl, {
+      active: Boolean(latestTab.active),
+      pinned: Boolean(latestTab.pinned),
+      title: latestTab.title,
+    });
+
+    return {
+      tabId,
+      chatId: resolvedChatId,
+      url: parsed.canonicalUrl,
+      ...(parsed.accountIndex !== undefined
+        ? { accountIndex: parsed.accountIndex }
+        : {}),
+    };
   }
 
   async resolveExistingTab(options: {
@@ -312,26 +1455,29 @@ export class GeminiTabPool {
       if (!verified) {
         throw new Error(`Tab ${options.tabId} is not an active Gemini tab`);
       }
+      this.touchRecord(verified.tabId);
       await this.ensureNoDiscard(verified.tabId);
       await this.ensureContentScriptReady(verified.tabId);
       return verified;
     }
 
     if (options.chatId) {
-      const mapped = this.chatIdToTabId.get(options.chatId);
+      const mapped = this.getTabIdForChat(options.chatId);
       if (mapped !== undefined) {
         const verified = await this.verifyGeminiTab(mapped);
-        if (verified) {
+        if (verified && verified.chatId === options.chatId) {
+          this.touchRecord(verified.tabId);
           await this.ensureNoDiscard(verified.tabId);
           await this.ensureContentScriptReady(verified.tabId);
           return verified;
         }
       }
       await this.syncExistingTabs();
-      const rescanned = this.chatIdToTabId.get(options.chatId);
+      const rescanned = this.getTabIdForChat(options.chatId);
       if (rescanned !== undefined) {
         const verified = await this.verifyGeminiTab(rescanned);
-        if (verified) {
+        if (verified && verified.chatId === options.chatId) {
+          this.touchRecord(verified.tabId);
           await this.ensureNoDiscard(verified.tabId);
           await this.ensureContentScriptReady(verified.tabId);
           return verified;
@@ -348,6 +1494,7 @@ export class GeminiTabPool {
     if (preferred?.id !== undefined) {
       const verified = await this.verifyGeminiTab(preferred.id);
       if (verified) {
+        this.touchRecord(verified.tabId);
         await this.ensureNoDiscard(verified.tabId);
         await this.ensureContentScriptReady(verified.tabId);
         return verified;
@@ -355,6 +1502,118 @@ export class GeminiTabPool {
     }
 
     throw new Error("No open Gemini tab found");
+  }
+
+  async resolveOrOpenReconcileTab(options: {
+    chatId: string;
+    url: string;
+    excludeTabId?: number;
+  }): Promise<{ tabId: number; url: string; reused: boolean }> {
+    await this.init();
+
+    const tryReuseTab = async (
+      tabId: number,
+    ): Promise<{ tabId: number; url: string; reused: boolean } | null> => {
+      if (tabId === options.excludeTabId) {
+        return null;
+      }
+      const verified = await this.verifyGeminiTab(tabId);
+      if (!verified || verified.chatId !== options.chatId) {
+        return null;
+      }
+      this.managedTabIds.add(verified.tabId);
+      this.touchRecord(verified.tabId);
+      await this.ensureNoDiscard(verified.tabId);
+      await this.ensureContentScriptReady(verified.tabId);
+      return { tabId: verified.tabId, url: verified.url, reused: true };
+    };
+
+    const mappedTabId = this.getTabIdForChat(options.chatId);
+    if (mappedTabId !== undefined) {
+      const reused = await tryReuseTab(mappedTabId);
+      if (reused) {
+        return reused;
+      }
+    }
+
+    await this.syncExistingTabs();
+    const rescannedTabId = this.getTabIdForChat(options.chatId);
+    if (rescannedTabId !== undefined) {
+      const reused = await tryReuseTab(rescannedTabId);
+      if (reused) {
+        return reused;
+      }
+    }
+
+    const openTabs = await chrome.tabs
+      .query({ url: "https://gemini.google.com/*" })
+      .catch(() => [] as chrome.tabs.Tab[]);
+    for (const tab of openTabs) {
+      if (tab.id === undefined || tab.id === options.excludeTabId || !tab.url) {
+        continue;
+      }
+      const parsed = parseGeminiUrl(tab.url);
+      if (!parsed.isGemini || parsed.chatId !== options.chatId) {
+        continue;
+      }
+      const reused = await tryReuseTab(tab.id);
+      if (reused) {
+        return reused;
+      }
+    }
+
+    const parsedInput = options.url ? parseGeminiUrl(options.url) : null;
+    const targetUrl =
+      parsedInput?.isGemini && parsedInput.chatId === options.chatId
+        ? options.url
+        : buildGeminiAppUrl({
+            chatId: options.chatId,
+            ...(parsedInput?.isGemini && parsedInput.accountIndex !== undefined
+              ? { accountIndex: parsedInput.accountIndex }
+              : {}),
+          });
+
+    const created = await chrome.tabs.create({ url: targetUrl, active: false });
+    if (created.id === undefined) {
+      throw new Error(
+        `Failed to create background reconcile tab for chatId "${options.chatId}"`,
+      );
+    }
+    const tabId = created.id;
+    this.managedTabIds.add(tabId);
+    this.registerMapping(tabId, options.chatId, targetUrl, {
+      active: false,
+      pinned: Boolean(created.pinned),
+    });
+    await this.ensureNoDiscard(tabId);
+    await this.ensureTabInCastorPoolGroup(tabId, created.windowId, {
+      collapse: true,
+    });
+    await this.waitForTabLoad(tabId);
+    await this.ensureContentScriptReady(tabId);
+
+    const latestTab = await chrome.tabs.get(tabId);
+    const currentUrl = latestTab.url ?? targetUrl;
+    const parsedLatest = parseGeminiUrl(currentUrl);
+    if (
+      parsedLatest.isGemini &&
+      parsedLatest.chatId &&
+      parsedLatest.chatId !== options.chatId
+    ) {
+      throw new Error(
+        `Background reconcile tab ${tabId} navigated to unexpected chatId "${parsedLatest.chatId}" (expected "${options.chatId}")`,
+      );
+    }
+    const finalUrl = parsedLatest.isGemini
+      ? parsedLatest.canonicalUrl
+      : currentUrl;
+    this.registerMapping(tabId, options.chatId, finalUrl, {
+      active: Boolean(latestTab.active),
+      pinned: Boolean(latestTab.pinned),
+      title: latestTab.title,
+    });
+
+    return { tabId, url: finalUrl, reused: false };
   }
 
   async findTabForAccount(accountIndex?: number): Promise<ResolvedTab | null> {
@@ -438,13 +1697,78 @@ export class GeminiTabPool {
     }
     this.managedTabIds.add(tab.id);
     await this.ensureNoDiscard(tab.id);
-    await this.ensureTabInCastorPoolGroup(tab.id);
+    await this.ensureTabInCastorPoolGroup(tab.id, tab.windowId, {
+      collapse: true,
+    });
     await this.waitForTabLoad(tab.id);
     await this.ensureContentScriptReady(tab.id);
     return tab.id;
   }
 
   async closeTab(tabId: number): Promise<void> {
+    await this.closeTabSilently(tabId);
+  }
+
+  private async disarmBeforeUnloadForTab(tabId: number): Promise<void> {
+    if (typeof chrome === "undefined") {
+      return;
+    }
+    const tab = await chrome.tabs?.get?.(tabId).catch(() => null);
+    if (tab?.discarded) {
+      return;
+    }
+
+    const tasks: Array<Promise<unknown>> = [];
+    if (chrome.tabs?.sendMessage) {
+      tasks.push(
+        chrome.tabs
+          .sendMessage(tabId, { type: "castor:prepareSilentClose" })
+          .catch(() => {}),
+      );
+    }
+    if (chrome.scripting?.executeScript) {
+      tasks.push(
+        chrome.scripting
+          .executeScript({
+            target: { tabId },
+            world: "MAIN",
+            func: (eventName: string) => {
+              try {
+                window.onbeforeunload = null;
+              } catch {
+                // Ignore read-only onbeforeunload.
+              }
+              try {
+                window.dispatchEvent(new Event(eventName));
+              } catch {
+                // Ignore dispatch errors.
+              }
+            },
+            args: ["castor:allow-unload"],
+          })
+          .catch(() => {}),
+      );
+    }
+
+    if (tasks.length === 0) {
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    await Promise.race([
+      Promise.allSettled(tasks),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 350);
+      }),
+    ]);
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+
+  private async closeTabSilently(tabId: number): Promise<void> {
+    this.closingTabIds.add(tabId);
+    await this.disarmBeforeUnloadForTab(tabId);
     this.unregisterTab(tabId);
     await chrome.tabs.remove(tabId).catch(() => {});
   }
@@ -458,6 +1782,7 @@ export class GeminiTabPool {
   async ensureTabInCastorPoolGroup(
     tabId: number,
     knownWindowId?: number,
+    options?: { collapse?: boolean },
   ): Promise<void> {
     try {
       if (
@@ -486,7 +1811,9 @@ export class GeminiTabPool {
           if (
             !latestTab ||
             latestTab.windowId === undefined ||
-            latestTab.pinned
+            latestTab.pinned ||
+            latestTab.active ||
+            this.tabRecords.get(tabId)?.active
           ) {
             return;
           }
@@ -518,24 +1845,38 @@ export class GeminiTabPool {
           const isThisTabActive =
             Boolean(latestTab.active) || activeTab?.id === tabId;
 
+          const shouldCollapse =
+            options?.collapse === true ? !isThisTabActive : false;
+
           const existingGroup = groups[0];
+          // Never steal a tab out of a user-created non-Castor browser tab group.
+          if (
+            latestTab.groupId !== undefined &&
+            latestTab.groupId >= 0 &&
+            latestTab.groupId !== existingGroup?.id
+          ) {
+            return;
+          }
+
           if (existingGroup) {
             if (latestTab.groupId !== existingGroup.id) {
-              const wasCollapsed = existingGroup.collapsed;
               await chrome.tabs.group({
                 groupId: existingGroup.id,
                 tabIds: [tabId],
               });
-              const groupContainsActive =
-                isThisTabActive || activeTab?.groupId === existingGroup.id;
-              if (wasCollapsed && !groupContainsActive) {
-                await chrome.tabGroups
-                  .update(existingGroup.id, {
-                    title: CASTOR_TAB_GROUP_TITLE,
-                    collapsed: true,
-                  })
-                  .catch(() => {});
-              }
+            }
+            const groupContainsActive =
+              isThisTabActive || activeTab?.groupId === existingGroup.id;
+            if (
+              (existingGroup.collapsed || shouldCollapse) &&
+              !groupContainsActive
+            ) {
+              await chrome.tabGroups
+                .update(existingGroup.id, {
+                  title: CASTOR_TAB_GROUP_TITLE,
+                  collapsed: true,
+                })
+                .catch(() => {});
             }
             return;
           }
@@ -548,7 +1889,7 @@ export class GeminiTabPool {
             await chrome.tabGroups
               .update(createdGroupId, {
                 title: CASTOR_TAB_GROUP_TITLE,
-                ...(isThisTabActive ? {} : { collapsed: true }),
+                ...(!isThisTabActive ? { collapsed: true } : {}),
               })
               .catch(() => {});
           }
@@ -569,6 +1910,16 @@ export class GeminiTabPool {
         !chrome.tabGroups?.get
       ) {
         return;
+      }
+      const initialTab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!initialTab) {
+        return;
+      }
+      if (initialTab.windowId !== undefined) {
+        const pendingGroupOp = this.windowGroupQueue.get(initialTab.windowId);
+        if (pendingGroupOp) {
+          await pendingGroupOp.catch(() => {});
+        }
       }
       const tab = await chrome.tabs.get(tabId).catch(() => null);
       if (!tab || tab.groupId === undefined || tab.groupId < 0) {
@@ -641,12 +1992,12 @@ export class GeminiTabPool {
       // Ignore and poll below.
     }
 
-    const deadline = Date.now() + CONTENT_READY_TIMEOUT_MS;
-    while (Date.now() <= deadline) {
+    const deadline = this.now() + this.contentReadyTimeoutMs;
+    while (this.now() <= deadline) {
       if (await ping()) {
         return;
       }
-      await sleep(150);
+      await this.sleepFn(150);
     }
 
     throw new Error(`Content script did not respond in tab ${tabId}`);
@@ -662,8 +2013,17 @@ export class GeminiTabPool {
     }
     const tabId = created.id;
     this.managedTabIds.add(tabId);
+    const parsedInitial = parseGeminiUrl(url);
+    this.registerMapping(
+      tabId,
+      expectedChatId ?? parsedInitial.chatId ?? `pending:${tabId}`,
+      parsedInitial.canonicalUrl,
+      { active: false, pinned: Boolean(created.pinned) },
+    );
     await this.ensureNoDiscard(tabId);
-    await this.ensureTabInCastorPoolGroup(tabId);
+    await this.ensureTabInCastorPoolGroup(tabId, created.windowId, {
+      collapse: true,
+    });
     await this.waitForTabLoad(tabId);
     await this.ensureContentScriptReady(tabId);
 
@@ -673,7 +2033,11 @@ export class GeminiTabPool {
     const resolvedChatId =
       parsed.chatId ?? expectedChatId ?? `pending:${tabId}`;
 
-    this.registerMapping(tabId, resolvedChatId, parsed.canonicalUrl);
+    this.registerMapping(tabId, resolvedChatId, parsed.canonicalUrl, {
+      active: Boolean(latestTab.active),
+      pinned: Boolean(latestTab.pinned),
+      title: latestTab.title,
+    });
 
     return {
       tabId,
@@ -693,18 +2057,25 @@ export class GeminiTabPool {
       this.unregisterTab(tabId);
       return null;
     }
-    if (!tab.url) {
+    const rawUrl = tab.url ?? tab.pendingUrl;
+    if (!rawUrl) {
       return null;
     }
-    const parsed = parseGeminiUrl(tab.url);
+    const parsed = parseGeminiUrl(rawUrl);
     if (!parsed.isGemini) {
       this.unregisterTab(tabId);
       return null;
     }
 
     const chatId =
-      parsed.chatId ?? this.tabIdToChatId.get(tabId) ?? `pending:${tabId}`;
-    this.registerMapping(tabId, chatId, parsed.canonicalUrl);
+      parsed.chatId ??
+      this.tabRecords.get(tabId)?.chatId ??
+      `pending:${tabId}`;
+    this.registerMapping(tabId, chatId, parsed.canonicalUrl, {
+      active: Boolean(tab.active),
+      pinned: Boolean(tab.pinned),
+      title: tab.title,
+    });
 
     return {
       tabId,
@@ -767,15 +2138,13 @@ export class GeminiTabPool {
       knownWindowId?: number;
       title?: string;
       reportExisting?: boolean;
+      active?: boolean;
+      pinned?: boolean;
     },
   ): void {
     const parsed = parseGeminiUrl(rawUrl);
     if (!parsed.isGemini) {
-      if (
-        this.tabIdToChatId.has(tabId) ||
-        this.tabIdToState.has(tabId) ||
-        this.tabIdToUrl.has(tabId)
-      ) {
+      if (this.tabRecords.has(tabId) || this.tabIdToUrl.has(tabId)) {
         this.unregisterTab(tabId);
         void this.ungroupFromCastorPoolIfNeeded(tabId);
       }
@@ -783,28 +2152,68 @@ export class GeminiTabPool {
     }
 
     void this.ensureNoDiscard(tabId);
-    void this.ensureTabInCastorPoolGroup(tabId, options?.knownWindowId);
 
     if (!isGeminiChatRoute(parsed.route)) {
-      const prevChatId = this.tabIdToChatId.get(tabId);
+      const existing = this.tabRecords.get(tabId);
+      const prevChatId = existing?.chatId;
       if (prevChatId) {
+        if (!isPendingChatId(prevChatId)) {
+          this.markChatDetachedFromTab(tabId, prevChatId);
+        }
         if (this.chatIdToTabId.get(prevChatId) === tabId) {
           this.chatIdToTabId.delete(prevChatId);
         }
-        this.tabIdToChatId.delete(tabId);
       }
-      this.tabIdToState.delete(tabId);
+      this.tabRecords.delete(tabId);
       this.tabIdToUrl.set(tabId, parsed.canonicalUrl);
+      this.notifyOpenChatsIfChanged();
+      this.schedulePersist();
       return;
     }
 
-    const oldChatId = this.tabIdToChatId.get(tabId);
-    const nextChatId = parsed.chatId ?? oldChatId ?? `pending:${tabId}`;
+    const existing = this.tabRecords.get(tabId);
+    const oldChatId = existing?.chatId;
+    const switchedFromRealChat =
+      Boolean(oldChatId && !isPendingChatId(oldChatId)) &&
+      (parsed.chatId ? oldChatId !== parsed.chatId : true);
+    const nextChatId =
+      parsed.chatId ??
+      (oldChatId && isPendingChatId(oldChatId)
+        ? oldChatId
+        : `pending:${tabId}`);
+    if (switchedFromRealChat) {
+      if (oldChatId) {
+        this.markChatDetachedFromTab(tabId, oldChatId);
+      }
+      if (existing) {
+        existing.state = TurnState.IDLE;
+      }
+    }
+
     const cleanedTitle = cleanTabTitle(options?.title);
     const silent = options?.silent ?? false;
 
+    const isActive = options?.active ?? existing?.active ?? false;
+    const isPinned = options?.pinned ?? existing?.pinned ?? false;
+
+    if (!isActive && !isPinned) {
+      void this.ensureTabInCastorPoolGroup(tabId, options?.knownWindowId, {
+        collapse: true,
+      });
+    }
+
+    const mappingResult = this.registerMapping(
+      tabId,
+      nextChatId,
+      parsed.canonicalUrl,
+      {
+        active: isActive,
+        pinned: isPinned,
+        title: cleanedTitle,
+      },
+    );
+
     if (parsed.chatId && oldChatId !== parsed.chatId) {
-      this.registerMapping(tabId, parsed.chatId, parsed.canonicalUrl);
       if (!silent) {
         if (oldChatId && isPendingChatId(oldChatId)) {
           this.onChatIdAssigned({
@@ -827,42 +2236,143 @@ export class GeminiTabPool {
           });
         }
       }
-    } else {
-      this.registerMapping(tabId, nextChatId, parsed.canonicalUrl);
-      if (!silent && options?.reportExisting && parsed.chatId) {
-        this.onSessionObserved?.({
-          chatId: parsed.chatId,
-          tabId,
-          url: parsed.canonicalUrl,
-          ...(cleanedTitle ? { title: cleanedTitle } : {}),
-          reason: "discovered",
-        });
-      }
+    } else if (!silent && options?.reportExisting && parsed.chatId) {
+      this.onSessionObserved?.({
+        chatId: parsed.chatId,
+        tabId,
+        url: parsed.canonicalUrl,
+        ...(cleanedTitle ? { title: cleanedTitle } : {}),
+        reason: "discovered",
+      });
+    }
+
+    if (mappingResult.hasDuplicateChatId && parsed.chatId) {
+      void this.deduplicateChatId(parsed.chatId, tabId);
     }
   }
 
-  private registerMapping(tabId: number, chatId: string, url: string): void {
-    const prevChatId = this.tabIdToChatId.get(tabId);
+  private touchRecord(tabId: number): void {
+    const rec = this.tabRecords.get(tabId);
+    if (rec) {
+      rec.lastActiveAt = this.now();
+      this.schedulePersist();
+    }
+  }
+
+  private markChatDetachedFromTab(tabId: number, chatId: string): void {
+    let detached = this.detachedChatsByTab.get(tabId);
+    if (!detached) {
+      detached = new Set<string>();
+      this.detachedChatsByTab.set(tabId, detached);
+    }
+    detached.add(chatId);
+  }
+
+  private registerMapping(
+    tabId: number,
+    chatId: string,
+    url: string,
+    meta?: {
+      active?: boolean;
+      pinned?: boolean;
+      title?: string;
+    },
+  ): { hasDuplicateChatId: boolean } {
+    const parsed = parseGeminiUrl(url);
+    const existing = this.tabRecords.get(tabId);
+    const prevChatId = existing?.chatId;
+
     if (prevChatId && prevChatId !== chatId) {
       if (this.chatIdToTabId.get(prevChatId) === tabId) {
         this.chatIdToTabId.delete(prevChatId);
+        // Re-link if another tab holds prevChatId.
+        for (const rec of this.tabRecords.values()) {
+          if (rec.tabId !== tabId && rec.chatId === prevChatId) {
+            this.chatIdToTabId.set(prevChatId, rec.tabId);
+            break;
+          }
+        }
       }
     }
-    this.tabIdToChatId.set(tabId, chatId);
-    this.chatIdToTabId.set(chatId, tabId);
+
+    this.detachedChatsByTab.get(tabId)?.delete(chatId);
+
+    const cleanedTitle = cleanTabTitle(meta?.title) ?? existing?.title;
+    const record: TabRecord = {
+      tabId,
+      chatId,
+      url,
+      ...(parsed.accountIndex !== undefined
+        ? { accountIndex: parsed.accountIndex }
+        : existing?.accountIndex !== undefined
+          ? { accountIndex: existing.accountIndex }
+          : {}),
+      state: existing?.state ?? TurnState.IDLE,
+      lastActiveAt: existing?.lastActiveAt ?? this.now(),
+      ephemeral: existing?.ephemeral ?? false,
+      active: meta?.active ?? existing?.active ?? false,
+      pinned: meta?.pinned ?? existing?.pinned ?? false,
+      ...(cleanedTitle ? { title: cleanedTitle } : {}),
+    };
+
+    this.tabRecords.set(tabId, record);
     this.tabIdToUrl.set(tabId, url);
+
+    let hasDuplicateChatId = false;
+    const existingOwner = this.chatIdToTabId.get(chatId);
+    if (
+      existingOwner !== undefined &&
+      existingOwner !== tabId &&
+      this.tabRecords.has(existingOwner) &&
+      !isPendingChatId(chatId)
+    ) {
+      hasDuplicateChatId = true;
+    } else {
+      this.chatIdToTabId.set(chatId, tabId);
+    }
+
+    this.notifyOpenChatsIfChanged();
+    this.schedulePersist();
+
+    return { hasDuplicateChatId };
   }
 
-  private unregisterTab(tabId: number): void {
-    const chatId = this.tabIdToChatId.get(tabId);
+  private unregisterTab(
+    tabId: number,
+    options?: { skipPersist?: boolean },
+  ): void {
+    const record = this.tabRecords.get(tabId);
+    const chatId = record?.chatId;
+    this.tabRecords.delete(tabId);
+
     if (chatId) {
       if (this.chatIdToTabId.get(chatId) === tabId) {
         this.chatIdToTabId.delete(chatId);
+        for (const rec of this.tabRecords.values()) {
+          if (rec.chatId === chatId) {
+            this.chatIdToTabId.set(chatId, rec.tabId);
+            break;
+          }
+        }
       }
-      this.tabIdToChatId.delete(tabId);
     }
+
     this.tabIdToUrl.delete(tabId);
-    this.tabIdToState.delete(tabId);
+    this.detachedChatsByTab.delete(tabId);
     this.managedTabIds.delete(tabId);
+
+    this.notifyOpenChatsIfChanged();
+    if (!options?.skipPersist) {
+      this.schedulePersist();
+    }
+  }
+
+  private notifyOpenChatsIfChanged(): void {
+    const ids = this.getOpenChatIds();
+    const key = ids.join(",");
+    if (key !== this.lastNotifiedOpenChatIdsKey) {
+      this.lastNotifiedOpenChatIdsKey = key;
+      this.onOpenChatsChanged?.(ids);
+    }
   }
 }

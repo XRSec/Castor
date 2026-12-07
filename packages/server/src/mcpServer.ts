@@ -16,6 +16,7 @@ import type { CastorBridge } from "./rpcBridge.js";
 
 export type McpTurnStatus =
   | "completed"
+  | "dispatched"
   | "needs_human_approval"
   | "timeout"
   | "error";
@@ -31,10 +32,14 @@ export interface McpChatToolOutput {
   auto_approved_tools: AutoApprovedToolLog[];
   dispatch_attempt?: number;
   reconciled_after_reload?: boolean;
+  from_cache?: boolean;
   error?: string;
 }
 
-export function mapTurnStateToStatus(state: TurnStateType): McpTurnStatus {
+export function mapTurnStateToStatus(
+  state: TurnStateType,
+  options?: { waitForCompletion?: boolean },
+): McpTurnStatus {
   switch (state) {
     case TurnState.IDLE:
       return "completed";
@@ -46,7 +51,7 @@ export function mapTurnStateToStatus(state: TurnStateType): McpTurnStatus {
     case TurnState.STREAMING:
     case TurnState.WAITING_APPROVAL:
     case TurnState.EXECUTING_TOOL:
-      return "timeout";
+      return options?.waitForCompletion === false ? "dispatched" : "timeout";
   }
 }
 
@@ -61,10 +66,14 @@ export function formatTurnPayload(input: {
   autoApprovedTools: AutoApprovedToolLog[];
   dispatchAttempt?: number;
   reconciledAfterReload?: boolean;
+  fromCache?: boolean;
   error?: string;
+  waitForCompletion?: boolean;
 }): McpChatToolOutput {
   return {
-    status: mapTurnStateToStatus(input.state),
+    status: mapTurnStateToStatus(input.state, {
+      waitForCompletion: input.waitForCompletion,
+    }),
     chat_id: input.chatId,
     url: input.url,
     ...(input.title !== undefined ? { title: input.title } : {}),
@@ -80,6 +89,7 @@ export function formatTurnPayload(input: {
     ...(input.reconciledAfterReload !== undefined
       ? { reconciled_after_reload: input.reconciledAfterReload }
       : {}),
+    ...(input.fromCache !== undefined ? { from_cache: input.fromCache } : {}),
     ...(input.error !== undefined ? { error: input.error } : {}),
   };
 }
@@ -92,11 +102,12 @@ export const CASTOR_MCP_INSTRUCTIONS = [
   "",
   "Tool Workflow:",
   "1. `castor_find_chats`: Search or list existing Gemini chats across open tabs and history before starting redundant chats.",
-  "2. `castor_chat`: Send a prompt to Gemini Web. Omit `chat_id` to start a new chat; provide `chat_id` to continue an existing chat.",
-  "3. `castor_inspect`: Poll or resume an active, timed-out, or human-approved turn (set `wait_until_idle_sec > 0`, e.g., 30-60).",
+  "2. `castor_chat`: Send a prompt to Gemini Web. Omit `chat_id` to start a new chat; provide `chat_id` to continue an existing chat. Set `wait_for_completion: false` for async fire-and-forget callbacks.",
+  "3. `castor_inspect`: Poll or resume an active, dispatched, timed-out, or human-approved turn (set `wait_until_idle_sec > 0`, e.g., 30-60).",
   "",
-  "Status Handling (`completed`, `needs_human_approval`, `timeout`, `error`):",
+  "Status Handling (`completed`, `dispatched`, `needs_human_approval`, `timeout`, `error`):",
   "- `completed`: Turn finished. Prefer `markdown` (clipboard-extracted) over `preview_text` when both are present.",
+  "- `dispatched`: Prompt was accepted asynchronously (`wait_for_completion: false`). Use `castor_inspect` later only if you need the reply.",
   "- `needs_human_approval`: A non-allowlisted Gemini Web tool card requires human action. Do NOT re-send `castor_chat`; surface `pending_approval` to the user to approve or deny in Gemini Web, then call `castor_inspect` with `wait_until_idle_sec` (e.g., 30-60).",
   "- `timeout`: The turn is still running in Gemini Web. Call `castor_inspect` with `wait_until_idle_sec` instead of re-sending `castor_chat` to avoid duplicate prompts.",
   "- `error`: Check `error` for details (for example, disconnected extension or missing Gemini session).",
@@ -125,7 +136,7 @@ export function createCastorMcpServer(
     {
       title: "Send prompt to Gemini Web",
       description:
-        "Send a prompt to Gemini Web (new chat or existing chat_id), automatically approve policy-allowed read-only tool calls, and wait for completion, human approval prompt, error, or timeout.",
+        "Send a prompt to Gemini Web (new chat or existing chat_id), automatically approve policy-allowed read-only tool calls, and optionally wait for completion, human approval prompt, error, or timeout (set wait_for_completion=false for async fire-and-forget callbacks).",
       inputSchema: {
         prompt: z.string().min(1).describe("Prompt text to send to Gemini"),
         chat_id: z
@@ -145,10 +156,32 @@ export function createCastorMcpServer(
           .optional()
           .default(90)
           .describe("Maximum seconds to wait for completion (default 90)"),
+        wait_for_completion: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe(
+            "Wait for the turn to settle before returning (default true). Set false for async fire-and-forget callbacks.",
+          ),
+        ephemeral: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe(
+            "Close/reclaim the Gemini tab after markdown extraction completes while not in foreground (default false).",
+          ),
       },
     },
-    async ({ prompt, chat_id, account_index, wait_timeout_sec }) => {
+    async ({
+      prompt,
+      chat_id,
+      account_index,
+      wait_timeout_sec,
+      wait_for_completion,
+      ephemeral,
+    }) => {
       try {
+        const shouldWait = wait_for_completion ?? true;
         const result = await bridge.chat({
           prompt,
           ...(chat_id !== undefined ? { chatId: chat_id } : {}),
@@ -156,7 +189,8 @@ export function createCastorMcpServer(
             ? { accountIndex: account_index }
             : {}),
           timeoutMs: Math.round((wait_timeout_sec ?? 90) * 1000),
-          waitForCompletion: true,
+          waitForCompletion: shouldWait,
+          ...(ephemeral !== undefined ? { ephemeral } : {}),
         });
 
         const payload = formatTurnPayload({
@@ -169,6 +203,7 @@ export function createCastorMcpServer(
           pendingApproval: result.pendingApproval,
           autoApprovedTools: result.autoApprovedTools,
           error: result.error,
+          waitForCompletion: shouldWait,
         });
 
         return {
@@ -219,14 +254,22 @@ export function createCastorMcpServer(
           .describe(
             "Optional seconds to wait for the turn to become idle (default 0)",
           ),
+        force_refresh: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe(
+            "Bypass local cache and force reloading/extracting latest content from Gemini tab (default false)",
+          ),
       },
     },
-    async ({ chat_id, wait_until_idle_sec }) => {
+    async ({ chat_id, wait_until_idle_sec, force_refresh }) => {
       try {
         const snapshot = await bridge.inspect({
           chatId: chat_id,
           includeMarkdown: true,
           waitUntilIdleSec: wait_until_idle_sec ?? 0,
+          forceRefresh: force_refresh ?? false,
         });
 
         const payload = formatTurnPayload({
@@ -240,6 +283,7 @@ export function createCastorMcpServer(
           autoApprovedTools: snapshot.autoApprovedTools,
           dispatchAttempt: snapshot.dispatchAttempt,
           reconciledAfterReload: snapshot.reconciledAfterReload,
+          fromCache: snapshot.fromCache,
           error: snapshot.error,
         });
 
@@ -286,6 +330,12 @@ export function createCastorMcpServer(
           .string()
           .optional()
           .describe("Optional search query to filter chats"),
+        account_index: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional()
+          .describe("Optional Google account index (/u/<n>)"),
         limit: z
           .number()
           .int()
@@ -293,13 +343,24 @@ export function createCastorMcpServer(
           .optional()
           .default(20)
           .describe("Maximum number of chats to return (default 20)"),
+        sync_cloud: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe(
+            "Sync with Gemini cloud sidebar/search when extension is connected (default true)",
+          ),
       },
     },
-    async ({ query, limit }) => {
+    async ({ query, account_index, limit, sync_cloud }) => {
       try {
         const res = await bridge.findChats({
           ...(query !== undefined ? { query } : {}),
+          ...(account_index !== undefined
+            ? { accountIndex: account_index }
+            : {}),
           limit: limit ?? 20,
+          syncCloud: sync_cloud ?? true,
         });
         return {
           content: [
@@ -387,6 +448,20 @@ export async function startHttpMcpServer(
             await transport.handleRequest(req, res, parsedBody);
             return;
           }
+          if (sid && !streamableTransports.has(sid)) {
+            res.writeHead(404, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                error: {
+                  code: -32001,
+                  message: "Session not found",
+                },
+                id: null,
+              }),
+            );
+            return;
+          }
           if (!sid && isInitializeRequest(parsedBody)) {
             const transport = new StreamableHTTPServerTransport({
               sessionIdGenerator: () => randomUUID(),
@@ -419,8 +494,32 @@ export async function startHttpMcpServer(
         }
 
         if (req.method === "GET" || req.method === "DELETE") {
-          if (!sid || !streamableTransports.has(sid)) {
-            res.writeHead(400).end("Invalid or missing mcp-session-id");
+          if (sid && !streamableTransports.has(sid)) {
+            res.writeHead(404, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                error: {
+                  code: -32001,
+                  message: "Session not found",
+                },
+                id: null,
+              }),
+            );
+            return;
+          }
+          if (!sid) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                error: {
+                  code: -32000,
+                  message: "Bad Request: Missing mcp-session-id header",
+                },
+                id: null,
+              }),
+            );
             return;
           }
           const transport = streamableTransports.get(sid)!;
@@ -511,6 +610,7 @@ export async function startHttpMcpServer(
       sseTransports.clear();
       await new Promise<void>((resolve) => {
         httpServer.close(() => resolve());
+        httpServer.closeAllConnections?.();
       });
     },
   };

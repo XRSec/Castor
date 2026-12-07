@@ -8,6 +8,7 @@ export type ProbeName =
   | "modelResponses"
   | "responseTextBody"
   | "responseActionBar"
+  | "responseFooterComplete"
   | "copyButton"
   | "streamingIndicator"
   | "toolExecutionCard"
@@ -75,6 +76,11 @@ export const PROBE_SELECTORS: Record<ProbeName, readonly string[]> = {
     '[data-test-id="message-actions"]',
     ".model-response-actions",
   ],
+  responseFooterComplete: [
+    ".response-footer.complete",
+    "message-actions.complete",
+    '[data-test-id="message-actions"].complete',
+  ],
   copyButton: [
     'button[aria-label*="Copy" i]',
     'button[data-test-id="copy-button"]',
@@ -133,12 +139,23 @@ export const PROBE_SELECTORS: Record<ProbeName, readonly string[]> = {
     "model-response .error",
   ],
   sidebarChatLinks: [
+    "conversations-list gem-nav-list-item",
+    'conversations-list [data-test-id="conversation"]',
+    'conversations-list a[href*="/app/"]',
+    'conversations-list a[href*="/devmode/"]',
     'nav a[href*="/app/"]',
     'aside a[href*="/app/"]',
-    'conversations-list a[href*="/app/"]',
+    'nav a[href*="/devmode/"]',
+    'aside a[href*="/devmode/"]',
     'a[href*="/app/"]',
+    'a[href*="/devmode/"]',
   ],
   sidebarNavSwitches: [
+    "conversations-list gem-nav-list-item",
+    "gem-nav-list-item[data-conversation-id]",
+    'conversations-list [data-test-id="conversation"]',
+    'conversations-list a[href*="/app/"]',
+    'conversations-list a[href*="/devmode/"]',
     'nav a[href*="/app"]',
     'aside a[href*="/app"]',
     'mat-sidenav a[href*="/app"]',
@@ -152,6 +169,7 @@ export const PROBE_SELECTORS: Record<ProbeName, readonly string[]> = {
     'button[aria-label*="New chat" i]',
     'button[aria-label*="新对话" i]',
     'a[aria-label*="New chat" i]',
+    'a[aria-label*="新对话" i]',
     'nav [role="listitem"]',
     'aside [role="listitem"]',
     'side-navigation-content [role="listitem"]',
@@ -195,6 +213,65 @@ const REJECT_BUTTON_TEXT_RE =
 
 const GENERIC_APPROVAL_CARD_STRATEGY_RE =
   /action-card|role="dialog"|role="region"|mat-card/;
+
+const GEMINI_HOSTNAME = "gemini.google.com";
+const LINK_DOMAIN_FILTERED_PROBES = new Set<ProbeName>([
+  "sidebarChatLinks",
+  "sidebarNavSwitches",
+  "searchResults",
+]);
+
+function getBaseOrigin(): string {
+  try {
+    if (typeof window !== "undefined" && window.location) {
+      if (window.location.origin && window.location.origin !== "null") {
+        return window.location.origin;
+      }
+      if (window.location.href) {
+        return new URL(window.location.href).origin;
+      }
+    }
+  } catch {
+    // Fallback to Gemini origin.
+  }
+  return "https://gemini.google.com";
+}
+
+export function isGeminiAnchor(el: Element): boolean {
+  if (el.tagName.toUpperCase() !== "A") {
+    return false;
+  }
+  const href = el.getAttribute("href");
+  if (!href) {
+    return false;
+  }
+  try {
+    const resolved = new URL(href, getBaseOrigin());
+    return (
+      (resolved.protocol === "https:" || resolved.protocol === "http:") &&
+      resolved.hostname === GEMINI_HOSTNAME
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function hasResponseFooterComplete(responseEl: Element): boolean {
+  if (queryProbe("responseFooterComplete", responseEl).element !== null) {
+    return true;
+  }
+  const next = responseEl.nextElementSibling;
+  if (next && next.tagName.toLowerCase() !== "model-response") {
+    if (
+      (typeof next.matches === "function" &&
+        next.matches(".response-footer.complete")) ||
+      queryProbe("responseFooterComplete", next).element !== null
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export interface ProbeOptions {
   visibleOnly?: boolean;
@@ -250,6 +327,11 @@ export function queryAllProbe(
       continue;
     }
     let filtered = visibleOnly ? matches.filter(isVisibleElement) : matches;
+    if (LINK_DOMAIN_FILTERED_PROBES.has(name)) {
+      filtered = filtered.filter((el) =>
+        el.tagName.toUpperCase() === "A" ? isGeminiAnchor(el) : true,
+      );
+    }
     if (
       name === "approvalCard" &&
       (visibleOnly || GENERIC_APPROVAL_CARD_STRATEGY_RE.test(strategy))
@@ -301,6 +383,13 @@ export function findProbeAncestor(
     try {
       const matched = startEl.closest(strategy);
       if (matched) {
+        if (
+          LINK_DOMAIN_FILTERED_PROBES.has(probeName) &&
+          matched.tagName.toUpperCase() === "A" &&
+          !isGeminiAnchor(matched)
+        ) {
+          continue;
+        }
         return matched;
       }
     } catch {

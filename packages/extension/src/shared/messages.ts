@@ -12,6 +12,7 @@ import type {
 export const CASTOR_ARM_CLIPBOARD_EVENT = "castor:arm-clipboard";
 export const CASTOR_CLIPBOARD_CAPTURED_EVENT = "castor:clipboard-captured";
 export const CASTOR_NETWORK_EVENT = "castor:network-event";
+export const CASTOR_ALLOW_UNLOAD_EVENT = "castor:allow-unload";
 
 export type StreamNetworkPhase =
   | "request_start"
@@ -38,6 +39,22 @@ export interface ClipboardCapturedDetail {
   text: string;
 }
 
+export interface DetachedTurnContext {
+  chatId: string;
+  url: string;
+  turnCountBefore: number;
+  userQueryCountBefore: number;
+  autoApprovedTools: AutoApprovedToolLog[];
+}
+
+export interface SidebarChatItem {
+  chatId: string;
+  title: string;
+  url: string;
+  index: number;
+  isActive: boolean;
+}
+
 export type BgToContentMessage =
   | { type: "castor:ping" }
   | { type: "castor:sendPrompt"; prompt: string }
@@ -45,7 +62,12 @@ export type BgToContentMessage =
   | { type: "castor:extractMarkdown"; messageIndex?: number }
   | { type: "castor:scrapeSidebar"; limit?: number }
   | { type: "castor:scrapeSearch"; query: string; limit?: number }
-  | { type: "castor:debugDumpDom" };
+  | { type: "castor:debugDumpDom" }
+  | { type: "castor:reconcileDetachedTurn"; context: DetachedTurnContext }
+  | { type: "castor:openChatsSync"; openChatIds: string[] }
+  | { type: "castor:getDraftStatus" }
+  | { type: "castor:scrapeSidebarTop"; limit?: number }
+  | { type: "castor:prepareSilentClose" };
 
 export type ContentToBgMessage =
   | {
@@ -74,7 +96,19 @@ export type ContentToBgMessage =
       type: "castor:trustedClick";
       x: number;
       y: number;
-    };
+    }
+  | { type: "castor:turnDetached"; context: DetachedTurnContext }
+  | {
+      type: "castor:handoffNavigation";
+      reason: "busy_demote" | "idle_promote" | "sidebar_switch";
+      targetChatId?: string;
+      targetUrl?: string;
+      isNewChat?: boolean;
+      currentChatId?: string;
+      currentUrl: string;
+    }
+  | { type: "castor:getOpenChats" }
+  | { type: "castor:sidebarActiveChats"; chats: SidebarChatItem[] };
 
 export interface SendPromptContentResponse {
   ok: boolean;
@@ -94,6 +128,26 @@ export interface ScrapeChatsContentResponse {
 export interface TrustedClickResponse {
   ok: boolean;
   error?: string;
+}
+
+export interface DraftStatusContentResponse {
+  draftLength: number;
+  isBusy: boolean;
+}
+
+export interface HandoffNavigationResponse {
+  ok: boolean;
+  action?: "promoted" | "reused_idle" | "opened_new" | "noop";
+  targetTabId?: number;
+  error?: string;
+}
+
+export interface OpenChatsResponse {
+  openChatIds: string[];
+}
+
+export interface ScrapeSidebarTopResponse {
+  chats: SidebarChatItem[];
 }
 
 export type EvaluateApprovalContentResponse = DaemonEvaluateApprovalResult;

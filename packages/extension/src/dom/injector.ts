@@ -59,59 +59,90 @@ function clearEditable(el: HTMLElement): void {
   }
 }
 
-function insertPromptText(el: HTMLElement, prompt: string): void {
+function populateMultilineParagraphs(el: HTMLElement, normalized: string): void {
+  while (el.firstChild) {
+    el.removeChild(el.firstChild);
+  }
+  const lines = normalized.split("\n");
+  for (const line of lines) {
+    const p = document.createElement("p");
+    if (line.length > 0) {
+      p.textContent = line;
+    } else {
+      p.appendChild(document.createElement("br"));
+    }
+    el.appendChild(p);
+  }
+}
+
+async function insertPromptText(el: HTMLElement, prompt: string): Promise<void> {
+  const normalized = prompt.replace(/\r\n?/g, "\n");
+  const isMultiline = normalized.includes("\n");
   el.focus();
 
   if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
-    el.value = prompt;
+    el.value = normalized;
     el.dispatchEvent(
       new InputEvent("input", {
         bubbles: true,
         cancelable: true,
-        inputType: "insertText",
-        data: prompt,
+        inputType: isMultiline ? "insertFromPaste" : "insertText",
+        data: isMultiline ? null : normalized,
       }),
     );
     return;
   }
 
-  let execInserted = false;
-  try {
-    execInserted = document.execCommand("insertText", false, prompt);
-  } catch {
-    execInserted = false;
+  // IMPORTANT: Never pass multiline text to document.execCommand("insertText")
+  // on Gemini's Quill editor — Blink splits on "\n" and fires insertParagraph,
+  // which triggers Gemini's Enter-to-send handler right after line 1 and drops
+  // the rest of the prompt.
+  if (!isMultiline) {
+    let execInserted = false;
+    try {
+      execInserted = document.execCommand("insertText", false, normalized);
+    } catch {
+      execInserted = false;
+    }
+
+    if (execInserted && getEditableValue(el).trim().length > 0) {
+      return;
+    }
   }
 
-  if (execInserted && getEditableValue(el).trim().length > 0) {
-    return;
-  }
-
-  // Fallback: synthetic ClipboardEvent paste + InputEvent
+  // Primary path for multiline prompts (and fallback for single-line):
+  // synthetic ClipboardEvent("paste") handled atomically by Quill's Clipboard module.
   try {
     const dt = new DataTransfer();
-    dt.setData("text/plain", prompt);
+    dt.setData("text/plain", normalized);
     const pasteEvent = new ClipboardEvent("paste", {
       bubbles: true,
       cancelable: true,
       clipboardData: dt,
     });
     el.dispatchEvent(pasteEvent);
+    if (isMultiline) {
+      await sleep(30);
+    }
   } catch {
-    // Some contexts disallow constructing ClipboardEvent with clipboardData.
+    // Some environments/test harnesses disallow constructing DataTransfer/ClipboardEvent.
   }
 
   if (getEditableValue(el).trim().length === 0) {
-    el.textContent = prompt;
+    if (isMultiline) {
+      populateMultilineParagraphs(el, normalized);
+    } else {
+      el.textContent = normalized;
+    }
+    el.dispatchEvent(
+      new InputEvent("input", {
+        bubbles: true,
+        cancelable: true,
+        inputType: isMultiline ? "insertFromPaste" : "insertText",
+        data: isMultiline ? null : normalized,
+      }),
+    );
   }
-
-  el.dispatchEvent(
-    new InputEvent("input", {
-      bubbles: true,
-      cancelable: true,
-      inputType: "insertText",
-      data: prompt,
-    }),
-  );
 }
 
 function isSendButtonEnabled(el: Element | null): el is HTMLElement {
@@ -154,7 +185,8 @@ export async function injectAndSendPrompt(
 
   const target = resolveEditableElement(editorHost);
   clearEditable(target);
-  insertPromptText(target, prompt);
+  await insertPromptText(target, prompt);
+  const isMultiline = /[\r\n]/.test(prompt);
 
   const deadline = Date.now() + SEND_BUTTON_WAIT_MS;
   let nudged = false;
@@ -173,8 +205,8 @@ export async function injectAndSendPrompt(
         new InputEvent("input", {
           bubbles: true,
           cancelable: true,
-          inputType: "insertText",
-          data: prompt,
+          inputType: isMultiline ? "insertFromPaste" : "insertText",
+          data: isMultiline ? null : prompt,
         }),
       );
     }

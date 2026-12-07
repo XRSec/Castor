@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import {
+  CacheInvalidatedPayloadSchema,
   CastorChatParamsSchema,
   CastorDebugDumpDomParamsSchema,
   CastorFindChatsParamsSchema,
@@ -25,12 +26,15 @@ import {
   type CastorInspectResult,
   type CastorStatusResult,
   type ChatIdAssignedPayload,
+  type ChatSummary,
+  type ChatSummaryStatus,
   type ClientRole,
   type EventMessage,
   type ExtDebugDumpDomResult,
   type ExtExtractMarkdownResult,
   type ExtFindChatsResult,
   type ExtInspectTurnResult,
+  type ExtReleaseTabResult,
   type ExtSendPromptResult,
   type RpcError,
   type RpcMethod,
@@ -148,6 +152,8 @@ export class CastorDaemon {
 
   private readonly pendingExtensionRpcs = new Map<string, PendingRpc>();
   private readonly turns = new Map<string, StoredTurn>();
+  private readonly invalidatedCaches = new Set<string>();
+  private readonly dispatchErrorChats = new Set<string>();
   private readonly autoApprovedLogs = new Map<string, AutoApprovedToolLog[]>();
   private readonly chatIdAliases = new Map<string, string>();
   private readonly turnWaiters = new Map<string, Set<TurnWaiter>>();
@@ -626,6 +632,8 @@ export class CastorDaemon {
         ),
       };
       this.autoApprovedLogs.set(canonicalChatId, mergedSnapshot.autoApprovedTools);
+      this.invalidatedCaches.delete(canonicalChatId);
+      this.dispatchErrorChats.delete(canonicalChatId);
 
       this.eventSeq += 1;
       this.turns.set(canonicalChatId, {
@@ -663,6 +671,38 @@ export class CastorDaemon {
       return;
     }
 
+    if (msg.event === "cache_invalidated") {
+      const payload = CacheInvalidatedPayloadSchema.parse(msg.payload);
+      const canonicalChatId = this.resolveChatAlias(payload.chatId);
+      const now = msg.timestamp ?? Date.now();
+      this.invalidatedCaches.add(canonicalChatId);
+
+      const stored = this.turns.get(canonicalChatId);
+      if (stored) {
+        const clearedSnapshot: TurnSnapshot = {
+          ...stored.snapshot,
+          previewText: "",
+        };
+        delete clearedSnapshot.markdown;
+        this.eventSeq += 1;
+        this.turns.set(canonicalChatId, {
+          seq: this.eventSeq,
+          snapshot: clearedSnapshot,
+        });
+      }
+
+      this.broadcastToClients({
+        type: "event",
+        event: "cache_invalidated",
+        payload: {
+          ...payload,
+          chatId: canonicalChatId,
+        },
+        timestamp: now,
+      });
+      return;
+    }
+
     if (msg.event === "chat_id_assigned") {
       const payload = ChatIdAssignedPayloadSchema.parse(msg.payload);
       const { oldChatId, chatId, tabId, url, title } = payload;
@@ -680,6 +720,13 @@ export class CastorDaemon {
           );
         }
         this.autoApprovedLogs.delete(oldChatId);
+
+        if (this.invalidatedCaches.delete(oldChatId)) {
+          this.invalidatedCaches.add(chatId);
+        }
+        if (this.dispatchErrorChats.delete(oldChatId)) {
+          this.dispatchErrorChats.add(chatId);
+        }
 
         const oldTurn = this.turns.get(oldChatId);
         if (oldTurn) {
@@ -747,7 +794,18 @@ export class CastorDaemon {
       const existing = this.turns.get(canonicalChatId);
       const hasWaiters = this.turnWaiters.has(canonicalChatId);
 
-      if (payload.state !== undefined) {
+      if (
+        payload.reason === "sidebar_discovered" &&
+        payload.tabId === undefined
+      ) {
+        if (existing && resolvedTitle !== undefined) {
+          existing.snapshot = {
+            ...existing.snapshot,
+            url: payload.url || existing.snapshot.url,
+            title: resolvedTitle,
+          };
+        }
+      } else if (payload.state !== undefined) {
         if (
           existing &&
           (!hasWaiters ||
@@ -757,8 +815,8 @@ export class CastorDaemon {
           this.eventSeq += 1;
           const nextSnapshot: TurnSnapshot = {
             ...existing.snapshot,
-            tabId: payload.tabId,
-            url: payload.url,
+            ...(payload.tabId !== undefined ? { tabId: payload.tabId } : {}),
+            url: payload.url || existing.snapshot.url,
             ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
             state: payload.state,
             updatedAt: Math.max(existing.snapshot.updatedAt, now),
@@ -777,7 +835,7 @@ export class CastorDaemon {
             seq: this.eventSeq,
             snapshot: {
               chatId: canonicalChatId,
-              tabId: payload.tabId,
+              ...(payload.tabId !== undefined ? { tabId: payload.tabId } : {}),
               url: payload.url,
               ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
               state: payload.state,
@@ -791,7 +849,8 @@ export class CastorDaemon {
       } else if (existing && resolvedTitle !== undefined) {
         existing.snapshot = {
           ...existing.snapshot,
-          url: payload.url,
+          ...(payload.tabId !== undefined ? { tabId: payload.tabId } : {}),
+          url: payload.url || existing.snapshot.url,
           title: resolvedTitle,
         };
       }
@@ -921,16 +980,173 @@ export class CastorDaemon {
 
   async handleCastorChat(params: CastorChatParams): Promise<CastorChatResult> {
     const parsed = CastorChatParamsSchema.parse(params);
+    const timeoutMs =
+      parsed.timeoutMs ?? this.config.defaultWaitTimeoutSec * 1000;
+    const waitForCompletion = parsed.waitForCompletion ?? true;
+    const accountIndex =
+      parsed.accountIndex ?? this.config.defaultAccountIndex;
+    const ephemeral = parsed.ephemeral;
+    const requestedChatId =
+      parsed.chatId && !parsed.newChat
+        ? this.resolveChatAlias(parsed.chatId)
+        : undefined;
+
+    if (!waitForCompletion && requestedChatId) {
+      if (!this.isExtensionConnected()) {
+        throw new DaemonRpcError(
+          "EXTENSION_NOT_CONNECTED",
+          "Chrome extension is not connected to Castor daemon",
+        );
+      }
+
+      const now = Date.now();
+      const existing = this.turns.get(requestedChatId)?.snapshot;
+      const logs = this.autoApprovedLogs.get(requestedChatId) ?? [];
+      const mergedLogs = mergeAutoApprovedTools(
+        logs,
+        existing?.autoApprovedTools ?? [],
+      );
+      const resolvedUrl =
+        existing?.url ?? `https://gemini.google.com/app/${requestedChatId}`;
+      const historyEntry = this.chatHistory.upsert({
+        chatId: requestedChatId,
+        title: existing?.title,
+        url: resolvedUrl,
+        updatedAt: now,
+        lastPromptPreview: parsed.prompt.slice(0, 80),
+      });
+      const resolvedTitle = historyEntry?.title ?? existing?.title;
+
+      this.invalidatedCaches.delete(requestedChatId);
+      this.dispatchErrorChats.delete(requestedChatId);
+
+      const dispatchingSnapshot: TurnSnapshot = {
+        chatId: requestedChatId,
+        ...(existing?.tabId !== undefined ? { tabId: existing.tabId } : {}),
+        url: resolvedUrl,
+        ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+        state: TurnState.DISPATCHING,
+        previewText: "",
+        autoApprovedTools: mergedLogs,
+        updatedAt: now,
+      };
+      this.eventSeq += 1;
+      this.turns.set(requestedChatId, {
+        seq: this.eventSeq,
+        snapshot: dispatchingSnapshot,
+      });
+
+      this.broadcastToClients({
+        type: "event",
+        event: "turn_state_changed",
+        payload: {
+          snapshot: dispatchingSnapshot,
+          ...(existing?.state !== undefined
+            ? { previousState: existing.state }
+            : {}),
+        },
+        timestamp: now,
+      });
+
+      void this.mutex.runExclusive(requestedChatId, async () => {
+        try {
+          const sendRes = await this.sendExtensionRpc<ExtSendPromptResult>(
+            "ext.sendPrompt",
+            {
+              prompt: parsed.prompt,
+              chatId: requestedChatId,
+              ...(accountIndex !== undefined ? { accountIndex } : {}),
+              ...(ephemeral !== undefined ? { ephemeral } : {}),
+              asyncDispatch: true,
+            },
+            Math.min(timeoutMs, 35000),
+          );
+          if (!sendRes.accepted) {
+            throw new DaemonRpcError(
+              "PROMPT_REJECTED",
+              "Extension did not accept prompt",
+            );
+          }
+          const canonical = this.resolveChatAlias(sendRes.chatId);
+          const currentTurn = this.turns.get(canonical);
+          if (currentTurn && (sendRes.tabId !== undefined || sendRes.url)) {
+            this.turns.set(canonical, {
+              seq: currentTurn.seq,
+              snapshot: {
+                ...currentTurn.snapshot,
+                ...(sendRes.tabId !== undefined ? { tabId: sendRes.tabId } : {}),
+                ...(sendRes.url ? { url: sendRes.url } : {}),
+              },
+            });
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.dispatchErrorChats.add(requestedChatId);
+          const currentTurn = this.turns.get(requestedChatId)?.snapshot;
+          const prevState = currentTurn?.state;
+          const errorSnapshot: TurnSnapshot = {
+            chatId: requestedChatId,
+            ...(currentTurn?.tabId !== undefined
+              ? { tabId: currentTurn.tabId }
+              : {}),
+            url: currentTurn?.url ?? resolvedUrl,
+            ...(currentTurn?.title !== undefined
+              ? { title: currentTurn.title }
+              : {}),
+            state: TurnState.ERROR,
+            previewText: currentTurn?.previewText ?? "",
+            autoApprovedTools:
+              this.autoApprovedLogs.get(requestedChatId) ??
+              currentTurn?.autoApprovedTools ??
+              [],
+            error: message,
+            updatedAt: Date.now(),
+          };
+          this.eventSeq += 1;
+          this.turns.set(requestedChatId, {
+            seq: this.eventSeq,
+            snapshot: errorSnapshot,
+          });
+          this.broadcastToClients({
+            type: "event",
+            event: "turn_state_changed",
+            payload: {
+              snapshot: errorSnapshot,
+              ...(prevState !== undefined ? { previousState: prevState } : {}),
+            },
+            timestamp: Date.now(),
+          });
+          const waiters = this.turnWaiters.get(requestedChatId);
+          if (waiters) {
+            for (const waiter of Array.from(waiters)) {
+              waiters.delete(waiter);
+              waiter.resolve(errorSnapshot);
+            }
+            if (waiters.size === 0) {
+              this.turnWaiters.delete(requestedChatId);
+            }
+          }
+        }
+      });
+
+      return {
+        chatId: requestedChatId,
+        ...(dispatchingSnapshot.tabId !== undefined
+          ? { tabId: dispatchingSnapshot.tabId }
+          : {}),
+        url: resolvedUrl,
+        ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+        state: TurnState.DISPATCHING,
+        previewText: "",
+        autoApprovedTools: mergedLogs,
+        updatedAt: now,
+      };
+    }
+
     const initialMutexKey =
       parsed.chatId && !parsed.newChat ? parsed.chatId : NEW_CHAT_MUTEX_KEY;
 
     return this.mutex.runExclusive(initialMutexKey, async (lease) => {
-      const timeoutMs =
-        parsed.timeoutMs ?? this.config.defaultWaitTimeoutSec * 1000;
-      const waitForCompletion = parsed.waitForCompletion ?? true;
-      const accountIndex =
-        parsed.accountIndex ?? this.config.defaultAccountIndex;
-
       const seqBeforeSend = this.eventSeq;
       const sendRes = await this.sendExtensionRpc<ExtSendPromptResult>(
         "ext.sendPrompt",
@@ -939,6 +1155,7 @@ export class CastorDaemon {
           ...(parsed.chatId !== undefined ? { chatId: parsed.chatId } : {}),
           ...(parsed.newChat !== undefined ? { newChat: parsed.newChat } : {}),
           ...(accountIndex !== undefined ? { accountIndex } : {}),
+          ...(ephemeral !== undefined ? { ephemeral } : {}),
         },
         Math.min(timeoutMs, 35000),
       );
@@ -958,11 +1175,28 @@ export class CastorDaemon {
         lease.rekey(currentChatId);
       }
 
+      this.invalidatedCaches.delete(currentChatId);
+      this.dispatchErrorChats.delete(currentChatId);
+
       if (!waitForCompletion) {
-        const cached = this.turns.get(currentChatId)?.snapshot;
+        const cachedTurn = this.turns.get(currentChatId);
+        const cached = cachedTurn?.snapshot;
         const logs = this.autoApprovedLogs.get(currentChatId) ?? [];
-        const resolvedUrl = cached?.url ?? currentUrl;
-        const resolvedUpdatedAt = cached?.updatedAt ?? Date.now();
+        const mergedLogs = mergeAutoApprovedTools(
+          logs,
+          cached?.autoApprovedTools ?? [],
+        );
+        const isFreshNonIdle =
+          cachedTurn !== undefined &&
+          cachedTurn.seq > seqBeforeSend &&
+          cachedTurn.snapshot.state !== TurnState.IDLE;
+        const nextState: TurnStateType = isFreshNonIdle
+          ? cachedTurn.snapshot.state
+          : TurnState.DISPATCHING;
+        const resolvedUrl = cached?.url || currentUrl;
+        const resolvedUpdatedAt = isFreshNonIdle
+          ? cachedTurn.snapshot.updatedAt
+          : Date.now();
         const historyEntry = this.chatHistory.upsert({
           chatId: currentChatId,
           title: cached?.title,
@@ -971,24 +1205,61 @@ export class CastorDaemon {
           lastPromptPreview: parsed.prompt.slice(0, 80),
         });
         const resolvedTitle = historyEntry?.title ?? cached?.title;
-        return {
+
+        const nextSnapshot: TurnSnapshot = {
           chatId: currentChatId,
-          tabId: currentTabId,
+          ...(currentTabId !== undefined
+            ? { tabId: currentTabId }
+            : cached?.tabId !== undefined
+              ? { tabId: cached.tabId }
+              : {}),
           url: resolvedUrl,
           ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
-          state: cached?.state ?? TurnState.STREAMING,
-          previewText: cached?.previewText ?? "",
-          ...(cached?.markdown !== undefined
-            ? { markdown: cached.markdown }
+          state: nextState,
+          previewText: isFreshNonIdle ? cachedTurn.snapshot.previewText : "",
+          ...(isFreshNonIdle && cachedTurn.snapshot.pendingApproval
+            ? { pendingApproval: cachedTurn.snapshot.pendingApproval }
             : {}),
-          ...(cached?.pendingApproval
-            ? { pendingApproval: cached.pendingApproval }
+          autoApprovedTools: mergedLogs,
+          ...(isFreshNonIdle && cachedTurn.snapshot.error
+            ? { error: cachedTurn.snapshot.error }
             : {}),
-          autoApprovedTools: mergeAutoApprovedTools(
-            logs,
-            cached?.autoApprovedTools ?? [],
-          ),
-          ...(cached?.error ? { error: cached.error } : {}),
+          updatedAt: resolvedUpdatedAt,
+        };
+
+        if (!isFreshNonIdle) {
+          this.eventSeq += 1;
+          this.turns.set(currentChatId, {
+            seq: this.eventSeq,
+            snapshot: nextSnapshot,
+          });
+          this.broadcastToClients({
+            type: "event",
+            event: "turn_state_changed",
+            payload: {
+              snapshot: nextSnapshot,
+              ...(cached?.state !== undefined
+                ? { previousState: cached.state }
+                : {}),
+            },
+            timestamp: resolvedUpdatedAt,
+          });
+        }
+
+        return {
+          chatId: currentChatId,
+          ...(nextSnapshot.tabId !== undefined
+            ? { tabId: nextSnapshot.tabId }
+            : {}),
+          url: resolvedUrl,
+          ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+          state: nextState,
+          previewText: nextSnapshot.previewText,
+          ...(nextSnapshot.pendingApproval
+            ? { pendingApproval: nextSnapshot.pendingApproval }
+            : {}),
+          autoApprovedTools: mergedLogs,
+          ...(nextSnapshot.error ? { error: nextSnapshot.error } : {}),
           updatedAt: resolvedUpdatedAt,
         };
       }
@@ -1052,7 +1323,9 @@ export class CastorDaemon {
         finalSnapshot.autoApprovedTools,
       );
 
+      const resolvedTabId = finalSnapshot.tabId ?? currentTabId;
       let markdown = finalSnapshot.markdown;
+      let releaseHandled = false;
       if (finalSnapshot.state === TurnState.IDLE) {
         try {
           const extracted =
@@ -1060,12 +1333,18 @@ export class CastorDaemon {
               "ext.extractMarkdown",
               {
                 chatId: currentChatId,
-                tabId: finalSnapshot.tabId ?? currentTabId,
+                ...(resolvedTabId !== undefined ? { tabId: resolvedTabId } : {}),
+                ...(ephemeral !== undefined
+                  ? { releaseIfEphemeral: ephemeral }
+                  : {}),
               },
               10000,
             );
           if (extracted.markdown.length > 0 || markdown === undefined) {
             markdown = extracted.markdown;
+          }
+          if (ephemeral) {
+            releaseHandled = true;
           }
         } catch (err) {
           console.error(
@@ -1073,6 +1352,22 @@ export class CastorDaemon {
           );
           if (markdown === undefined && finalSnapshot.previewText.length > 0) {
             markdown = finalSnapshot.previewText;
+          }
+        }
+
+        if (ephemeral && !releaseHandled) {
+          try {
+            await this.sendExtensionRpc<ExtReleaseTabResult>(
+              "ext.releaseTab",
+              {
+                chatId: currentChatId,
+                ...(resolvedTabId !== undefined ? { tabId: resolvedTabId } : {}),
+                onlyIfEphemeral: true,
+              },
+              5000,
+            );
+          } catch {
+            // Best-effort tab release
           }
         }
       }
@@ -1087,9 +1382,31 @@ export class CastorDaemon {
       });
       const resolvedTitle = historyEntry?.title ?? finalSnapshot.title;
 
+      const updatedCachedSnapshot: TurnSnapshot = {
+        ...finalSnapshot,
+        chatId: currentChatId,
+        url: resolvedUrl,
+        ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+        ...(markdown !== undefined ? { markdown } : {}),
+        autoApprovedTools,
+      };
+      if (ephemeral && finalSnapshot.state === TurnState.IDLE) {
+        delete updatedCachedSnapshot.tabId;
+      } else if (resolvedTabId !== undefined) {
+        updatedCachedSnapshot.tabId = resolvedTabId;
+      }
+
+      this.invalidatedCaches.delete(currentChatId);
+      this.dispatchErrorChats.delete(currentChatId);
+      this.eventSeq += 1;
+      this.turns.set(currentChatId, {
+        seq: this.eventSeq,
+        snapshot: updatedCachedSnapshot,
+      });
+
       return {
         chatId: currentChatId,
-        tabId: finalSnapshot.tabId ?? currentTabId,
+        ...(resolvedTabId !== undefined ? { tabId: resolvedTabId } : {}),
         url: resolvedUrl,
         ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
         state: finalSnapshot.state,
@@ -1110,48 +1427,135 @@ export class CastorDaemon {
   ): Promise<CastorInspectResult> {
     const parsed = CastorInspectParamsSchema.parse(params);
     const includeMarkdown = parsed.includeMarkdown ?? true;
+    const forceRefresh = parsed.forceRefresh ?? false;
     const waitUntilIdleSec = params.waitUntilIdleSec ?? 0;
 
-    if (waitUntilIdleSec > 0 && parsed.chatId) {
-      const canonical = this.resolveChatAlias(parsed.chatId);
+    const targetChatId = parsed.chatId
+      ? this.resolveChatAlias(parsed.chatId)
+      : undefined;
+
+    const cachedTurn = targetChatId ? this.turns.get(targetChatId) : undefined;
+    const cached = cachedTurn?.snapshot;
+    const isInvalidated = targetChatId
+      ? this.invalidatedCaches.has(targetChatId)
+      : false;
+    const hasUsableIdleCache =
+      cached !== undefined &&
+      cached.state === TurnState.IDLE &&
+      !isInvalidated &&
+      Boolean(cached.markdown || cached.previewText);
+    const hasDispatchErrorCache =
+      targetChatId !== undefined &&
+      cached !== undefined &&
+      cached.state === TurnState.ERROR &&
+      (cached.tabId === undefined || this.dispatchErrorChats.has(targetChatId));
+
+    if (!forceRefresh && targetChatId) {
+      if (hasDispatchErrorCache) {
+        return { ...cached, fromCache: true };
+      }
+      if (!this.isExtensionConnected() && hasUsableIdleCache) {
+        return { ...cached, fromCache: true };
+      }
+      if (hasUsableIdleCache && cached.tabId === undefined) {
+        return { ...cached, fromCache: true };
+      }
+    }
+
+    if (waitUntilIdleSec > 0 && targetChatId) {
       let current: TurnSnapshot | undefined;
       try {
         current = await this.sendExtensionRpc<ExtInspectTurnResult>(
           "ext.inspectTurn",
           {
-            chatId: canonical,
+            chatId: targetChatId,
             ...(parsed.tabId !== undefined ? { tabId: parsed.tabId } : {}),
             includeMarkdown: false,
+            ...(forceRefresh ? { forceRefresh: true } : {}),
           },
           5000,
         );
       } catch {
-        current = this.turns.get(canonical)?.snapshot;
+        current = this.turns.get(targetChatId)?.snapshot;
       }
 
       if (!current || !isTerminalWaitState(current.state)) {
         const seqNow = this.eventSeq;
         await this.waitForTerminalTurn(
-          canonical,
+          targetChatId,
           seqNow,
           Math.round(waitUntilIdleSec * 1000),
         );
       }
     }
 
-    const targetChatId = parsed.chatId
-      ? this.resolveChatAlias(parsed.chatId)
+    const latestCachedTurn = targetChatId
+      ? this.turns.get(targetChatId)
       : undefined;
+    const latestCached = latestCachedTurn?.snapshot;
+    const latestIsInvalidated = targetChatId
+      ? this.invalidatedCaches.has(targetChatId)
+      : false;
+    const latestHasUsableIdleCache =
+      latestCached !== undefined &&
+      latestCached.state === TurnState.IDLE &&
+      !latestIsInvalidated &&
+      Boolean(latestCached.markdown || latestCached.previewText);
+    const latestHasDispatchErrorCache =
+      targetChatId !== undefined &&
+      latestCached !== undefined &&
+      latestCached.state === TurnState.ERROR &&
+      (latestCached.tabId === undefined ||
+        this.dispatchErrorChats.has(targetChatId));
 
-    const inspected = await this.sendExtensionRpc<ExtInspectTurnResult>(
-      "ext.inspectTurn",
-      {
-        ...(targetChatId !== undefined ? { chatId: targetChatId } : {}),
-        ...(parsed.tabId !== undefined ? { tabId: parsed.tabId } : {}),
-        includeMarkdown,
-      },
-      15000,
-    );
+    if (!forceRefresh && latestHasDispatchErrorCache && latestCached) {
+      return { ...latestCached, fromCache: true };
+    }
+
+    let inspected: ExtInspectTurnResult;
+    try {
+      inspected = await this.sendExtensionRpc<ExtInspectTurnResult>(
+        "ext.inspectTurn",
+        {
+          ...(targetChatId !== undefined ? { chatId: targetChatId } : {}),
+          ...(parsed.tabId !== undefined ? { tabId: parsed.tabId } : {}),
+          includeMarkdown,
+          ...(forceRefresh ? { forceRefresh: true } : {}),
+        },
+        forceRefresh ? 25000 : 15000,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTabNotFound =
+        /no open gemini tab/i.test(msg) ||
+        /tab.*(not found|closed)/i.test(msg) ||
+        (err instanceof DaemonRpcError &&
+          (err.code === "TAB_NOT_FOUND" ||
+            err.code === "EXTENSION_NOT_CONNECTED" ||
+            err.code === "EXTENSION_DISCONNECTED"));
+
+      if (!forceRefresh && isTabNotFound && latestCached && targetChatId) {
+        if (latestHasUsableIdleCache) {
+          if (latestCached.tabId !== undefined) {
+            const cleaned: TurnSnapshot = { ...latestCached };
+            delete cleaned.tabId;
+            this.turns.set(targetChatId, {
+              seq: latestCachedTurn!.seq,
+              snapshot: cleaned,
+            });
+            return { ...cleaned, fromCache: true };
+          }
+          return { ...latestCached, fromCache: true };
+        }
+        if (
+          latestCached.state === TurnState.ERROR ||
+          latestCached.state === TurnState.DISPATCHING
+        ) {
+          return { ...latestCached, fromCache: true };
+        }
+      }
+      throw err;
+    }
 
     const canonical = this.resolveChatAlias(inspected.chatId);
     const logs = this.autoApprovedLogs.get(canonical) ?? [];
@@ -1185,6 +1589,8 @@ export class CastorDaemon {
       }
     }
 
+    this.invalidatedCaches.delete(canonical);
+    this.dispatchErrorChats.delete(canonical);
     this.eventSeq += 1;
     this.turns.set(canonical, { snapshot: merged, seq: this.eventSeq });
     const historyEntry = this.chatHistory.upsert({
@@ -1196,7 +1602,60 @@ export class CastorDaemon {
     if (historyEntry?.title !== undefined) {
       merged.title = historyEntry.title;
     }
-    return merged;
+    return { ...merged, fromCache: false };
+  }
+
+  private enrichChatSummaries(chats: ChatSummary[]): ChatSummary[] {
+    return chats.map((chat) => {
+      const canonical = this.resolveChatAlias(chat.chatId);
+      const storedTurn = this.turns.get(canonical);
+      const stored = storedTurn?.snapshot;
+      const isInvalidated = this.invalidatedCaches.has(canonical);
+
+      if (
+        chat.isOpenTab === false &&
+        stored &&
+        stored.tabId !== undefined &&
+        stored.state === TurnState.IDLE
+      ) {
+        const cleaned: TurnSnapshot = { ...stored };
+        delete cleaned.tabId;
+        this.turns.set(canonical, {
+          seq: storedTurn.seq,
+          snapshot: cleaned,
+        });
+      }
+
+      const currentStored = this.turns.get(canonical)?.snapshot;
+      const hasOpenTab =
+        chat.isOpenTab === true ||
+        chat.tabId !== undefined ||
+        (currentStored?.tabId !== undefined && chat.isOpenTab !== false);
+
+      let status: ChatSummaryStatus;
+      if (hasOpenTab) {
+        status = currentStored?.state ?? TurnState.IDLE;
+      } else if (
+        currentStored &&
+        currentStored.state === TurnState.IDLE &&
+        !isInvalidated &&
+        Boolean(currentStored.markdown || currentStored.previewText)
+      ) {
+        status = "closed_cached";
+      } else {
+        status = "cloud_only";
+      }
+
+      return {
+        ...chat,
+        ...(currentStored?.tabId !== undefined &&
+        chat.tabId === undefined &&
+        chat.isOpenTab !== false
+          ? { tabId: currentStored.tabId }
+          : {}),
+        status,
+      };
+    });
   }
 
   async handleCastorFindChats(
@@ -1204,10 +1663,15 @@ export class CastorDaemon {
   ): Promise<CastorFindChatsResult> {
     const parsed = CastorFindChatsParamsSchema.parse(params);
     const limit = parsed.limit ?? 20;
+    const syncCloud = parsed.syncCloud ?? true;
+    const accountIndex =
+      parsed.accountIndex ?? this.config.defaultAccountIndex;
 
     if (!this.isExtensionConnected()) {
       return {
-        chats: this.chatHistory.find(parsed.query, limit),
+        chats: this.enrichChatSummaries(
+          this.chatHistory.find(parsed.query, limit),
+        ),
         source: "cache",
       };
     }
@@ -1217,9 +1681,9 @@ export class CastorDaemon {
         "ext.findChats",
         {
           ...(parsed.query !== undefined ? { query: parsed.query } : {}),
-          accountIndex:
-            parsed.accountIndex ?? this.config.defaultAccountIndex,
+          ...(accountIndex !== undefined ? { accountIndex } : {}),
           ...(parsed.limit !== undefined ? { limit: parsed.limit } : {}),
+          syncCloud,
         },
         15000,
       );
@@ -1233,7 +1697,33 @@ export class CastorDaemon {
           })),
         );
       }
-      return result;
+
+      const merged: ChatSummary[] = [];
+      const seen = new Set<string>();
+      for (const chat of result.chats) {
+        const canonical = this.resolveChatAlias(chat.chatId);
+        if (!seen.has(canonical)) {
+          seen.add(canonical);
+          merged.push({ ...chat, chatId: canonical });
+        }
+      }
+      if (merged.length < limit) {
+        for (const cached of this.chatHistory.find(parsed.query, limit)) {
+          const canonical = this.resolveChatAlias(cached.chatId);
+          if (!seen.has(canonical)) {
+            seen.add(canonical);
+            merged.push(cached);
+            if (merged.length >= limit) {
+              break;
+            }
+          }
+        }
+      }
+
+      return {
+        ...result,
+        chats: this.enrichChatSummaries(merged.slice(0, limit)),
+      };
     } catch (err) {
       if (
         err instanceof DaemonRpcError &&
@@ -1241,7 +1731,9 @@ export class CastorDaemon {
           err.code === "EXTENSION_DISCONNECTED")
       ) {
         return {
-          chats: this.chatHistory.find(parsed.query, limit),
+          chats: this.enrichChatSummaries(
+            this.chatHistory.find(parsed.query, limit),
+          ),
           source: "cache",
         };
       }

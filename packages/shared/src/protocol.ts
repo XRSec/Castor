@@ -21,6 +21,11 @@ export const AUTO_CONTINUE_PROMPT = "继续";
 export const MAX_AUTO_CONTINUE_ROUNDS = 5;
 export const CASTOR_TAB_GROUP_TITLE = "Castor Pool";
 export const MAX_CHAT_HISTORY_ENTRIES = 50;
+export const MAX_BACKGROUND_POOL_TABS = 5;
+export const IDLE_TAB_TTL_MS = 300_000;
+export const CROSS_DEVICE_POLL_INTERVAL_MS = 90_000;
+export const CROSS_DEVICE_FOCUS_COOLDOWN_MS = 15_000;
+export const AUTO_RESPAWN_DELAY_MS = 300;
 
 export const ClientRoleSchema = z.enum(["extension", "proxy", "cli"]);
 export type ClientRole = z.infer<typeof ClientRoleSchema>;
@@ -65,6 +70,7 @@ export const RpcMethodSchema = z.enum([
   "ext.extractMarkdown",
   "ext.findChats",
   "ext.debugDumpDom",
+  "ext.releaseTab",
   "daemon.evaluateApproval",
   "daemon.reportAutoApproval",
 ]);
@@ -99,6 +105,7 @@ export const EventNameSchema = z.enum([
   "chat_id_assigned",
   "session_observed",
   "extension_status",
+  "cache_invalidated",
 ]);
 export type EventName = z.infer<typeof EventNameSchema>;
 
@@ -124,12 +131,13 @@ export const SessionObservedReasonSchema = z.enum([
   "switched",
   "title_updated",
   "reconciled",
+  "sidebar_discovered",
 ]);
 export type SessionObservedReason = z.infer<typeof SessionObservedReasonSchema>;
 
 export const SessionObservedPayloadSchema = z.object({
   chatId: z.string(),
-  tabId: z.number().int(),
+  tabId: z.number().int().optional(),
   url: z.string(),
   title: z.string().optional(),
   state: TurnStateSchema.optional(),
@@ -149,6 +157,17 @@ export type ExtensionStatusPayload = z.infer<
   typeof ExtensionStatusPayloadSchema
 >;
 
+export const CacheInvalidatedPayloadSchema = z.object({
+  chatId: z.string(),
+  tabId: z.number().int().optional(),
+  reason: z
+    .enum(["sidebar_promoted", "force_refresh", "tab_reloaded"])
+    .optional(),
+});
+export type CacheInvalidatedPayload = z.infer<
+  typeof CacheInvalidatedPayloadSchema
+>;
+
 export const EventMessageSchema = z.object({
   type: z.literal("event"),
   event: EventNameSchema,
@@ -157,6 +176,7 @@ export const EventMessageSchema = z.object({
     ChatIdAssignedPayloadSchema.strict(),
     SessionObservedPayloadSchema.strict(),
     ExtensionStatusPayloadSchema.strict(),
+    CacheInvalidatedPayloadSchema.strict(),
     z.record(z.string(), z.unknown()),
   ]),
   timestamp: z.number().optional(),
@@ -176,6 +196,12 @@ export type WireMessage = z.infer<typeof WireMessageSchema>;
 
 // --- Typed RPC Param & Result Schemas ---
 
+export const ChatSummaryStatusSchema = z.union([
+  TurnStateSchema,
+  z.enum(["closed_cached", "cloud_only"]),
+]);
+export type ChatSummaryStatus = z.infer<typeof ChatSummaryStatusSchema>;
+
 export const ChatSummarySchema = z.object({
   chatId: z.string(),
   title: z.string(),
@@ -184,6 +210,9 @@ export const ChatSummarySchema = z.object({
   isOpenTab: z.boolean().optional(),
   snippet: z.string().optional(),
   updatedAtText: z.string().optional(),
+  status: ChatSummaryStatusSchema.optional(),
+  isActiveInSidebar: z.boolean().optional(),
+  sidebarIndex: z.number().int().nonnegative().optional(),
 });
 export type ChatSummary = z.infer<typeof ChatSummarySchema>;
 
@@ -220,6 +249,7 @@ export const CastorChatParamsSchema = z.object({
   accountIndex: z.number().int().nonnegative().optional(),
   timeoutMs: z.number().int().positive().optional(),
   waitForCompletion: z.boolean().optional(),
+  ephemeral: z.boolean().optional(),
 });
 export type CastorChatParams = z.infer<typeof CastorChatParamsSchema>;
 
@@ -243,10 +273,13 @@ export const CastorInspectParamsSchema = z.object({
   chatId: z.string().optional(),
   tabId: z.number().int().optional(),
   includeMarkdown: z.boolean().optional(),
+  forceRefresh: z.boolean().optional(),
 });
 export type CastorInspectParams = z.infer<typeof CastorInspectParamsSchema>;
 
-export const CastorInspectResultSchema = TurnSnapshotSchema;
+export const CastorInspectResultSchema = TurnSnapshotSchema.extend({
+  fromCache: z.boolean().optional(),
+});
 export type CastorInspectResult = z.infer<typeof CastorInspectResultSchema>;
 
 // castor.find_chats / castor_find_chats
@@ -254,6 +287,7 @@ export const CastorFindChatsParamsSchema = z.object({
   query: z.string().optional(),
   accountIndex: z.number().int().nonnegative().optional(),
   limit: z.number().int().positive().optional(),
+  syncCloud: z.boolean().optional(),
 });
 export type CastorFindChatsParams = z.infer<typeof CastorFindChatsParamsSchema>;
 
@@ -301,12 +335,14 @@ export const ExtSendPromptParamsSchema = z.object({
   newChat: z.boolean().optional(),
   accountIndex: z.number().int().nonnegative().optional(),
   tabId: z.number().int().optional(),
+  ephemeral: z.boolean().optional(),
+  asyncDispatch: z.boolean().optional(),
 });
 export type ExtSendPromptParams = z.infer<typeof ExtSendPromptParamsSchema>;
 
 export const ExtSendPromptResultSchema = z.object({
   chatId: z.string(),
-  tabId: z.number().int(),
+  tabId: z.number().int().optional(),
   url: z.string(),
   accepted: z.boolean(),
 });
@@ -317,6 +353,7 @@ export const ExtInspectTurnParamsSchema = z.object({
   chatId: z.string().optional(),
   tabId: z.number().int().optional(),
   includeMarkdown: z.boolean().optional(),
+  forceRefresh: z.boolean().optional(),
 });
 export type ExtInspectTurnParams = z.infer<typeof ExtInspectTurnParamsSchema>;
 
@@ -328,6 +365,7 @@ export const ExtExtractMarkdownParamsSchema = z.object({
   chatId: z.string().optional(),
   tabId: z.number().int().optional(),
   messageIndex: z.number().int().optional(),
+  releaseIfEphemeral: z.boolean().optional(),
 });
 export type ExtExtractMarkdownParams = z.infer<
   typeof ExtExtractMarkdownParamsSchema
@@ -356,6 +394,20 @@ export type ExtDebugDumpDomParams = z.infer<typeof ExtDebugDumpDomParamsSchema>;
 
 export const ExtDebugDumpDomResultSchema = DebugDumpDomResultSchema;
 export type ExtDebugDumpDomResult = DebugDumpDomResult;
+
+// ext.releaseTab
+export const ExtReleaseTabParamsSchema = z.object({
+  chatId: z.string().optional(),
+  tabId: z.number().int().optional(),
+  onlyIfEphemeral: z.boolean().optional(),
+});
+export type ExtReleaseTabParams = z.infer<typeof ExtReleaseTabParamsSchema>;
+
+export const ExtReleaseTabResultSchema = z.object({
+  closed: z.boolean(),
+  reason: z.string().optional(),
+});
+export type ExtReleaseTabResult = z.infer<typeof ExtReleaseTabResultSchema>;
 
 // daemon.evaluateApproval
 export const DaemonEvaluateApprovalParamsSchema = z.object({

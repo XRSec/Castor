@@ -18,7 +18,7 @@ Operate Gemini Web deterministically through the `castor-gemini-mcp` MCP server 
 
 Before dispatching prompts (or when diagnosing connection failures):
 
-1. Ensure the Chrome/Chromium browser is running, the unpacked Castor extension (`packages/extension`) is loaded, and at least one `https://gemini.google.com` tab is signed in and open (or let Castor open/reuse one when extension is connected).
+1. Ensure the Chrome/Chromium browser is running, the unpacked Castor extension (`packages/extension/dist`) is loaded, and at least one `https://gemini.google.com` tab is signed in and open (or let Castor open/reuse one when extension is connected).
 2. Run a quick status check from the Castor repo root:
    ```bash
    pnpm castor:cli status
@@ -31,12 +31,12 @@ Before dispatching prompts (or when diagnosing connection failures):
 
 | Tool | Parameters | Purpose |
 |---|---|---|
-| `castor_find_chats` | `query?: string`, `limit?: number = 20` | Search open tabs and Gemini history/sidebar before starting a new thread |
-| `castor_chat` | `prompt: string`, `chat_id?: string`, `account_index?: number`, `wait_timeout_sec?: number = 90` | Send a prompt to a new or existing chat and wait for a terminal state or timeout |
-| `castor_inspect` | `chat_id: string`, `wait_until_idle_sec?: number = 0` | Read current state, `markdown`, `preview_text`, and `pending_approval` (optionally polling until idle) |
+| `castor_find_chats` | `query?: string`, `account_index?: number`, `limit?: number = 20`, `sync_cloud?: boolean = true` | Search open tabs, local cache, and Gemini cloud sidebar/history (`sync_cloud: false` for fast local-only lookup); returns `status` hints (`TurnState` for open tabs, `closed_cached`, or `cloud_only`) |
+| `castor_chat` | `prompt: string`, `chat_id?: string`, `account_index?: number`, `wait_timeout_sec?: number = 90`, `wait_for_completion?: boolean = true`, `ephemeral?: boolean = false` | Send a prompt to a new or existing chat; `wait_for_completion: false` returns `dispatched` immediately (fast async dispatch); `ephemeral: true` auto-closes the background tab right after markdown extraction |
+| `castor_inspect` | `chat_id: string`, `wait_until_idle_sec?: number = 0`, `force_refresh?: boolean = false` | Read current state, `markdown`, `preview_text`, and `pending_approval`; returns local cache instantly when tab is closed (`force_refresh: false`), or reloads/reopens the tab when `force_refresh: true` |
 
 All `castor_chat` and `castor_inspect` calls return:
-- `status`: `"completed" | "needs_human_approval" | "timeout" | "error"`
+- `status`: `"completed" | "dispatched" | "needs_human_approval" | "timeout" | "error"`
 - `chat_id`, `url`, `title?`
 - `markdown?`, `preview_text`
 - `pending_approval?`, `auto_approved_tools`
@@ -45,11 +45,17 @@ All `castor_chat` and `castor_inspect` calls return:
 ### Execution Steps
 
 1. **Locate or reuse existing chats first.**
-   Call `castor_find_chats({ query })` to find an existing conversation before creating a redundant chat. If continuing a prior thread, pass its `chat_id` to `castor_chat`.
-2. **Send the prompt and record `chat_id`.**
-   Call `castor_chat({ prompt, chat_id?, account_index?, wait_timeout_sec? })`. Always capture the returned `chat_id` for follow-ups and recovery.
-3. **Handle `status` deterministically:**
+   Call `castor_find_chats({ query, account_index?, sync_cloud? })` to find an existing conversation before creating a redundant chat. Note the returned `status` hint (`TurnState` if open, `closed_cached` if locally cached, `cloud_only` if only in Gemini cloud history).
+2. **Choose dispatch options intentionally (`ephemeral`, `wait_for_completion`).**
+   - For **one-off queries** that do not need follow-up turns, pass `ephemeral: true` to `castor_chat` so Castor auto-closes the background tab right after extracting markdown and keeps the 5-tab background pool clean.
+   - For **fire-and-forget / async dispatch** (especially on cold start), pass `wait_for_completion: false` to receive `status: "dispatched"` immediately, then call `castor_inspect` later only if you need the response.
+   - Always capture the returned `chat_id` for follow-ups and recovery.
+3. **Use `force_refresh` appropriately when inspecting.**
+   - Default `castor_inspect({ chat_id })` (`force_refresh: false`) returns cached markdown immediately if the tab was closed/GC'd.
+   - When reading a user's **recent mobile or cross-device Gemini conversation** (or any `cloud_only` / potentially stale `closed_cached` thread), pass `force_refresh: true` (`castor_inspect({ chat_id, force_refresh: true })`) to reload or reopen the tab and fetch the latest turns.
+4. **Handle `status` deterministically:**
    - `completed`: Extract `markdown` (fall back to `preview_text` if `markdown` is absent). Review `auto_approved_tools` if auditing tool calls.
+   - `dispatched`: Prompt was accepted asynchronously (`wait_for_completion: false`). **Do NOT re-send `castor_chat`**; poll with `castor_inspect({ chat_id, wait_until_idle_sec: 45 })` only if you need the output.
    - `needs_human_approval`: **NEVER re-send `castor_chat`.** Present `pending_approval` details (server/tool/raw prompt) and `url` to the user, ask them to approve or deny the tool prompt in the `gemini.google.com` tab, and then resume with:
      ```json
      { "chat_id": "<chat_id>", "wait_until_idle_sec": 30 }
@@ -84,14 +90,25 @@ Build the workspace once (`pnpm install && pnpm build`), then register `castor-g
 Optional flags/env: `--account <n>` (`CASTOR_ACCOUNT_INDEX`), `--policy <path>` (`CASTOR_POLICY_PATH`), `--history <path>` (`CASTOR_HISTORY_PATH`), `--host` / `--port` (`CASTOR_WS_HOST`, `CASTOR_WS_PORT`, default `127.0.0.1:18960`). If port `18960` is already owned by another Castor daemon, additional `castor-mcp` processes automatically attach as WS proxy clients.
 
 **Streamable HTTP / SSE transport (shared persistent daemon on port `18961`):**
-Start the HTTP MCP daemon:
+Start the persistent HTTP MCP daemon from the Castor repo root (recommended for daily use):
+```bash
+pnpm start:http
+# or with npm:
+npm run start:http
+```
+For development hot-reload (`tsx watch`; auto-restarts on source edits and drops active connections), use `pnpm dev:http` / `npm run dev:http`. If starting from outside the repo root or with custom ports/flags, invoke the built entrypoint directly:
 ```bash
 node /path/to/Castor/packages/server/dist/index.js --http --http-port 18961
 ```
 Endpoints exposed:
-- Streamable HTTP: `http://127.0.0.1:18961/mcp`
+- Streamable HTTP: `http://127.0.0.1:18961/mcp` (supports automatic 404 session re-handshake recovery if the daemon restarts or `mcp-session-id` expires)
 - Legacy SSE: `http://127.0.0.1:18961/sse` (POST `/messages`)
 - Health check: `GET http://127.0.0.1:18961/health`
+
+### Tab Orchestration & Cross-Device Sync Notes
+
+- **Unified Tab Pool:** Castor manages both human and MCP Gemini tabs (`1-Chat-1-Tab` isolation, `chrome.storage.session` persistence, busy-demote / idle-promote switching, 5-tab background LRU cap with elastic overload + 5-min TTL alarm GC, and single-retry auto-respawn if an active tab closes mid-turn).
+- **Cross-Device Sync Sentinel:** Window focus (`15s` cooldown) and `90s` sidebar checks sync mobile/other-device chats and auto-reload stale open tabs when the prompt draft is empty; still prefer `force_refresh: true` in `castor_inspect` whenever you explicitly need the very latest mobile turns.
 
 ### CLI Diagnostics
 

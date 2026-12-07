@@ -13,8 +13,18 @@ import {
   type TurnState as TurnStateType,
 } from "@castor/shared";
 import { extractLatestMarkdown, readPreviewText } from "../dom/extractor.js";
-import { queryAllProbe, queryProbe } from "../dom/selectors.js";
-import type { StreamNetworkEventDetail } from "../shared/messages.js";
+import {
+  PROBE_SELECTORS,
+  hasResponseFooterComplete,
+  isVisibleElement,
+  queryAllProbe,
+  queryProbe,
+} from "../dom/selectors.js";
+import {
+  CASTOR_ALLOW_UNLOAD_EVENT,
+  type DetachedTurnContext,
+  type StreamNetworkEventDetail,
+} from "../shared/messages.js";
 import {
   evaluateAndHandleApproval,
   extractApprovalInfo,
@@ -23,6 +33,8 @@ import {
 import { shouldAutoContinueReply } from "./autoContinue.js";
 import { dismissNoticeDialogsIfNeeded } from "./noticeDialog.js";
 
+export type { DetachedTurnContext };
+
 const TICK_INTERVAL_MS = 150;
 const WATCHDOG_STORAGE_KEY = "castor:active_turn_watchdog";
 const WATCHDOG_MAX_AGE_MS = 5 * 60 * 1000;
@@ -30,6 +42,7 @@ const RELOAD_HYDRATION_TIMEOUT_MS = 8000;
 const RELOAD_HYDRATION_SETTLE_MS = 2000;
 const RELOAD_ACTION_BAR_WAIT_MS = 1500;
 const POLL_STEP_MS = 200;
+const PASSIVE_PREVIEW_STABLE_MS = 1500;
 
 export type PromptInjector = (
   prompt: string,
@@ -44,9 +57,17 @@ export interface DispatchOptions {
   isAutoContinue?: boolean;
 }
 
+export interface ReconcileTimingOptions {
+  hydrationTimeoutMs?: number;
+  settleMs?: number;
+  actionBarWaitMs?: number;
+  pollIntervalMs?: number;
+}
+
 export interface TurnFsmControllerOptions {
   onDomActivity?: () => void;
   defaultInjector?: PromptInjector;
+  onActiveTurnDetached?: (context: DetachedTurnContext) => void;
 }
 
 interface WatchdogPersistedState {
@@ -72,6 +93,25 @@ function sleep(ms: number): Promise<void> {
 function getCurrentChatId(): string {
   const parsed = parseGeminiUrl(window.location.href);
   return parsed.chatId ?? "pending";
+}
+
+function getCanonicalUrlForChat(chatId: string): string {
+  const parsed = parseGeminiUrl(window.location.href);
+  if (parsed.chatId === chatId) {
+    return parsed.canonicalUrl || window.location.href;
+  }
+  if (
+    parsed.isGemini &&
+    parsed.route !== "other" &&
+    parsed.route !== "search"
+  ) {
+    const prefix =
+      parsed.accountIndex !== undefined ? `/u/${parsed.accountIndex}` : "";
+    return `https://gemini.google.com${prefix}/${parsed.route}${chatId !== "pending" ? `/${chatId}` : ""}`;
+  }
+  return chatId !== "pending"
+    ? `https://gemini.google.com/app/${chatId}`
+    : "https://gemini.google.com/app";
 }
 
 function normalizeCleanTitleCandidate(
@@ -187,6 +227,54 @@ function hasActionBarWithCopyOnLatestResponse(): boolean {
   return false;
 }
 
+function detectStreamingIndicator(acknowledgedStaleNodes: WeakSet<Element>): {
+  element: Element | null;
+  onlyAriaBusy: boolean;
+  ariaBusyElements: Element[];
+} {
+  const strategies = PROBE_SELECTORS.streamingIndicator;
+  let ariaBusyElements: Element[] = [];
+
+  for (const strategy of strategies) {
+    let matches: Element[] = [];
+    try {
+      matches = Array.from(document.querySelectorAll(strategy)).filter(
+        isVisibleElement,
+      );
+    } catch {
+      continue;
+    }
+    if (strategy === 'model-response .markdown[aria-busy="true"]') {
+      ariaBusyElements = matches.filter(
+        (el) => !acknowledgedStaleNodes.has(el),
+      );
+      continue;
+    }
+    if (matches.length === 0) {
+      continue;
+    }
+    return {
+      element: matches[0] ?? null,
+      onlyAriaBusy: false,
+      ariaBusyElements: [],
+    };
+  }
+
+  if (ariaBusyElements.length > 0) {
+    return {
+      element: ariaBusyElements[0] ?? null,
+      onlyAriaBusy: true,
+      ariaBusyElements,
+    };
+  }
+
+  return {
+    element: null,
+    onlyAriaBusy: false,
+    ariaBusyElements: [],
+  };
+}
+
 export class TurnFsmController {
   private state: TurnStateType = TurnState.IDLE;
   private turnActive = false;
@@ -217,6 +305,11 @@ export class TurnFsmController {
   private ackReceivedForTurn = false;
   private attemptAckSeen = false;
   private attemptStreamErrorSeen = false;
+  private networkStreamEofSeen = false;
+  private locallyDispatchedTurn = false;
+  private lastPreviewText = "";
+  private lastPreviewChangedAt: number = Date.now();
+  private acknowledgedStaleAriaBusyNodes = new WeakSet<Element>();
   private attemptWaitResolver: ((acked: boolean) => void) | null = null;
   private stallWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -230,9 +323,13 @@ export class TurnFsmController {
   private lockPending = false;
 
   private lastObservedChatId: string = getCurrentChatId();
+  private expectedChatId: string | null = null;
+  private expectedUrl: string | null = null;
+  private internalReloadPending = false;
 
   private readonly onStateChange: TurnStateListener;
   private readonly onDomActivity?: () => void;
+  private readonly onActiveTurnDetached?: (context: DetachedTurnContext) => void;
 
   constructor(
     onStateChange: TurnStateListener,
@@ -243,9 +340,11 @@ export class TurnFsmController {
     if (typeof onDomActivityOrOptions === "function") {
       this.onDomActivity = onDomActivityOrOptions;
       this.defaultInjector = options?.defaultInjector;
+      this.onActiveTurnDetached = options?.onActiveTurnDetached;
     } else if (onDomActivityOrOptions) {
       this.onDomActivity = onDomActivityOrOptions.onDomActivity;
       this.defaultInjector = onDomActivityOrOptions.defaultInjector;
+      this.onActiveTurnDetached = onDomActivityOrOptions.onActiveTurnDetached;
     }
   }
 
@@ -276,9 +375,12 @@ export class TurnFsmController {
 
   handleChatSwitch(nextChatId?: string): void {
     const resolved = nextChatId ?? getCurrentChatId();
-    if (resolved !== this.lastObservedChatId) {
-      this.lastObservedChatId = resolved;
-      if (!this.turnActive) {
+
+    if (!this.turnActive) {
+      if (resolved !== this.lastObservedChatId) {
+        this.lastObservedChatId = resolved;
+        this.expectedChatId = null;
+        this.expectedUrl = null;
         this.evaluatedSignatures.clear();
         this.pendingApproval = undefined;
         this.error = undefined;
@@ -288,13 +390,139 @@ export class TurnFsmController {
         this.autoContinueCount = 0;
         this.autoContinueInFlight = false;
         this.isCastorManagedPrompt = false;
+        this.internalReloadPending = false;
+        this.networkStreamEofSeen = false;
+        this.locallyDispatchedTurn = false;
+        this.lastPreviewText = readPreviewText();
+        this.lastPreviewChangedAt = Date.now();
+        this.acknowledgedStaleAriaBusyNodes = new WeakSet<Element>();
         this.updatedAt = Date.now();
         if (this.state !== TurnState.IDLE) {
           this.transitionTo(TurnState.IDLE);
         }
       }
+      this.evaluateTick();
+      return;
     }
-    this.evaluateTick();
+
+    // Active turn: check if we were waiting on a pending chatId assignment.
+    if (!this.expectedChatId || this.expectedChatId === "pending") {
+      if (resolved !== "pending") {
+        this.expectedChatId = resolved;
+        this.expectedUrl = getCanonicalUrlForChat(resolved);
+        this.lastObservedChatId = resolved;
+        this.evaluateTick();
+      } else {
+        this.lastObservedChatId = "pending";
+      }
+      return;
+    }
+
+    if (resolved === this.expectedChatId) {
+      this.lastObservedChatId = resolved;
+      return;
+    }
+
+    // Mid-turn drift detected (A -> B or A -> pending).
+    const originChatId = this.expectedChatId;
+    const originUrl =
+      this.expectedUrl ?? `https://gemini.google.com/app/${originChatId}`;
+    const prevState = this.state;
+    const committedBeforeSwitch =
+      this.ackReceivedForTurn || this.attemptAckSeen || this.sawActivePhase;
+    const detachedContext: DetachedTurnContext = {
+      chatId: originChatId,
+      url: originUrl,
+      turnCountBefore: this.turnCountBefore,
+      userQueryCountBefore: this.userQueryCountBefore,
+      autoApprovedTools: [...this.autoApprovedTools],
+    };
+
+    this.dispatchGeneration += 1;
+    this.resolveAttemptWaiter(false);
+    this.clearWatchdogTimers();
+    this.clearPersistedWatchdogState();
+    this.releaseActiveLock();
+
+    this.resetLocalStateForChat(resolved);
+
+    if (!committedBeforeSwitch) {
+      const errorSnapshot: TurnSnapshot = {
+        chatId: originChatId,
+        url: originUrl,
+        state: TurnState.ERROR,
+        previewText: "",
+        autoApprovedTools: detachedContext.autoApprovedTools,
+        error: `Navigated away from chat ${originChatId} before StreamGenerate ACK`,
+        updatedAt: Date.now(),
+      };
+      this.onStateChange(errorSnapshot, prevState);
+    } else {
+      this.onActiveTurnDetached?.(detachedContext);
+    }
+  }
+
+  private resetLocalStateForChat(resolvedChatId: string): void {
+    this.state = TurnState.IDLE;
+    this.turnActive = false;
+    this.sawActivePhase = false;
+    this.expectedChatId = null;
+    this.expectedUrl = null;
+    this.lastObservedChatId = resolvedChatId;
+    this.turnCountBefore = 0;
+    this.userQueryCountBefore = 0;
+    this.baselineResponseCount = 0;
+    this.baselinePreviewText = "";
+    this.activePrompt = "";
+    this.dispatchAttempt = undefined;
+    this.reconciledAfterReload = undefined;
+    this.reloadAttempted = false;
+    this.ackReceivedForTurn = false;
+    this.attemptAckSeen = false;
+    this.attemptStreamErrorSeen = false;
+    this.networkStreamEofSeen = false;
+    this.locallyDispatchedTurn = false;
+    this.lastPreviewText = readPreviewText();
+    this.lastPreviewChangedAt = Date.now();
+    this.acknowledgedStaleAriaBusyNodes = new WeakSet<Element>();
+    this.extractedMarkdown = undefined;
+    this.actionBarStableSince = null;
+    this.pendingApproval = undefined;
+    this.autoApprovedTools = [];
+    this.error = undefined;
+    this.evaluatedSignatures.clear();
+    this.autoContinueCount = 0;
+    this.autoContinueInFlight = false;
+    this.isCastorManagedPrompt = false;
+    this.internalReloadPending = false;
+    this.updatedAt = Date.now();
+  }
+
+  private anchorExpectedChatFromCurrentUrl(): void {
+    const parsed = parseGeminiUrl(window.location.href);
+    this.expectedChatId = parsed.chatId ?? "pending";
+    this.expectedUrl = parsed.canonicalUrl || window.location.href;
+    this.lastObservedChatId = this.expectedChatId;
+  }
+
+  private checkDriftDuringTurn(): boolean {
+    if (!this.turnActive) {
+      return false;
+    }
+    const liveChatId = getCurrentChatId();
+    if (!this.expectedChatId || this.expectedChatId === "pending") {
+      if (liveChatId !== "pending") {
+        this.expectedChatId = liveChatId;
+        this.expectedUrl = getCanonicalUrlForChat(liveChatId);
+        this.lastObservedChatId = liveChatId;
+      }
+      return false;
+    }
+    if (liveChatId !== this.expectedChatId) {
+      this.handleChatSwitch(liveChatId);
+      return true;
+    }
+    return false;
   }
 
   stop(): void {
@@ -318,17 +546,29 @@ export class TurnFsmController {
     return this.state !== TurnState.IDLE && this.state !== TurnState.ERROR;
   }
 
+  isInternalReloadPending(): boolean {
+    return this.internalReloadPending;
+  }
+
   notifyTurnStarted(): void {
     const count = queryAllProbe("modelResponses").count;
+    const currentPreview = readPreviewText();
+    this.anchorExpectedChatFromCurrentUrl();
     this.turnCountBefore = count;
     this.userQueryCountBefore = queryAllProbe("userQueries").count;
     this.baselineResponseCount = count;
-    this.baselinePreviewText = readPreviewText();
+    this.baselinePreviewText = currentPreview;
+    this.lastPreviewText = currentPreview;
+    this.lastPreviewChangedAt = Date.now();
+    this.networkStreamEofSeen = false;
+    this.locallyDispatchedTurn = false;
+    this.acknowledgedStaleAriaBusyNodes = new WeakSet<Element>();
     this.activePrompt = "";
     this.isCastorManagedPrompt = false;
     this.dispatchAttempt = undefined;
     this.reconciledAfterReload = undefined;
     this.reloadAttempted = false;
+    this.internalReloadPending = false;
     this.autoContinueCount = 0;
     this.autoContinueInFlight = false;
     this.turnActive = true;
@@ -351,13 +591,21 @@ export class TurnFsmController {
     const currentResponses = queryAllProbe("modelResponses").count;
     const currentUserQueries = queryAllProbe("userQueries").count;
 
+    this.anchorExpectedChatFromCurrentUrl();
     this.lastInjector = injector;
     this.isCastorManagedPrompt = true;
+    this.internalReloadPending = false;
     this.turnCountBefore = options?.baselineTurnCount ?? currentResponses;
     this.userQueryCountBefore =
       options?.baselineUserQueryCount ?? currentUserQueries;
+    const currentPreview = readPreviewText();
     this.baselineResponseCount = this.turnCountBefore;
-    this.baselinePreviewText = readPreviewText();
+    this.baselinePreviewText = currentPreview;
+    this.lastPreviewText = currentPreview;
+    this.lastPreviewChangedAt = Date.now();
+    this.networkStreamEofSeen = false;
+    this.locallyDispatchedTurn = true;
+    this.acknowledgedStaleAriaBusyNodes = new WeakSet<Element>();
     this.activePrompt = prompt;
     this.dispatchAttempt = 1;
     this.reconciledAfterReload = options?.reconciledAfterReload
@@ -399,6 +647,12 @@ export class TurnFsmController {
     if (gen !== this.dispatchGeneration) {
       return { ok: false, error: "Dispatch superseded" };
     }
+    if (this.checkDriftDuringTurn()) {
+      return {
+        ok: false,
+        error: "Navigated away from chat during prompt injection",
+      };
+    }
 
     if (
       !firstResult.ok &&
@@ -420,12 +674,13 @@ export class TurnFsmController {
   }
 
   handleNetworkEvent(detail: StreamNetworkEventDetail): void {
-    if (!this.turnActive) {
+    if (!this.turnActive || this.checkDriftDuringTurn()) {
       return;
     }
 
     switch (detail.phase) {
       case "request_start": {
+        this.networkStreamEofSeen = false;
         this.disarmStallWatchdog();
         break;
       }
@@ -433,6 +688,7 @@ export class TurnFsmController {
       case "ttfb_200": {
         this.attemptAckSeen = true;
         this.ackReceivedForTurn = true;
+        this.networkStreamEofSeen = false;
         this.disarmStallWatchdog();
         if (this.state === TurnState.DISPATCHING) {
           this.transitionTo(TurnState.STREAMING);
@@ -442,6 +698,7 @@ export class TurnFsmController {
       }
 
       case "stream_eof": {
+        this.networkStreamEofSeen = true;
         if (!this.attemptAckSeen) {
           this.attemptAckSeen = true;
           this.ackReceivedForTurn = true;
@@ -451,6 +708,7 @@ export class TurnFsmController {
           this.resolveAttemptWaiter(true);
         }
         this.armStallWatchdog();
+        this.scheduleTick();
         break;
       }
 
@@ -487,10 +745,19 @@ export class TurnFsmController {
     const gen = ++this.dispatchGeneration;
     this.lastInjector = injector;
     this.isCastorManagedPrompt = true;
+    this.internalReloadPending = false;
+    this.expectedChatId = saved.chatId;
+    this.expectedUrl = saved.url;
+    this.lastObservedChatId = saved.chatId;
     this.turnCountBefore = saved.turnCountBefore;
     this.userQueryCountBefore = saved.userQueryCountBefore;
     this.baselineResponseCount = saved.turnCountBefore;
     this.baselinePreviewText = "";
+    this.lastPreviewText = readPreviewText();
+    this.lastPreviewChangedAt = Date.now();
+    this.networkStreamEofSeen = false;
+    this.locallyDispatchedTurn = false;
+    this.acknowledgedStaleAriaBusyNodes = new WeakSet<Element>();
     this.activePrompt = saved.prompt;
     this.autoApprovedTools = [...saved.autoApprovedTools];
     this.reloadAttempted = true;
@@ -503,24 +770,123 @@ export class TurnFsmController {
     // Enter STREAMING so Web Lock stays held and terminal IDLE/ERROR transition emits an event.
     this.transitionTo(TurnState.STREAMING);
 
-    const deadline = Date.now() + RELOAD_HYDRATION_TIMEOUT_MS;
+    await this.runReconciliationCore({
+      gen,
+      chatId: saved.chatId,
+      turnCountBefore: saved.turnCountBefore,
+      userQueryCountBefore: saved.userQueryCountBefore,
+      autoApprovedTools: saved.autoApprovedTools,
+      allowResend: true,
+      prompt: saved.prompt,
+      injector,
+    });
+  }
+
+  async reconcileDetachedTurn(
+    context: DetachedTurnContext,
+    options?: ReconcileTimingOptions,
+  ): Promise<void> {
+    const currentParsed = parseGeminiUrl(window.location.href);
+    if (currentParsed.chatId !== context.chatId) {
+      const mismatchSnapshot: TurnSnapshot = {
+        chatId: context.chatId,
+        url: context.url,
+        state: TurnState.ERROR,
+        previewText: "",
+        autoApprovedTools: [...context.autoApprovedTools],
+        error: `Detached turn recovery URL (${currentParsed.chatId ?? "pending"}) does not match expected chat ${context.chatId}`,
+        updatedAt: Date.now(),
+      };
+      this.onStateChange(mismatchSnapshot, this.state);
+      return;
+    }
+
+    const gen = ++this.dispatchGeneration;
+    this.isCastorManagedPrompt = false;
+    this.internalReloadPending = false;
+    this.expectedChatId = context.chatId;
+    this.expectedUrl = context.url;
+    this.lastObservedChatId = context.chatId;
+    this.turnCountBefore = context.turnCountBefore;
+    this.userQueryCountBefore = context.userQueryCountBefore;
+    this.baselineResponseCount = context.turnCountBefore;
+    this.baselinePreviewText = "";
+    this.lastPreviewText = readPreviewText();
+    this.lastPreviewChangedAt = Date.now();
+    this.networkStreamEofSeen = false;
+    this.locallyDispatchedTurn = false;
+    this.acknowledgedStaleAriaBusyNodes = new WeakSet<Element>();
+    this.activePrompt = "";
+    this.dispatchAttempt = undefined;
+    this.reconciledAfterReload = undefined;
+    this.reloadAttempted = true;
+    this.autoApprovedTools = [...context.autoApprovedTools];
+    this.extractedMarkdown = undefined;
+    this.ackReceivedForTurn = true;
+    this.attemptAckSeen = true;
+    this.attemptStreamErrorSeen = false;
+    this.turnActive = true;
+    this.sawActivePhase = false;
+    this.actionBarStableSince = null;
+    this.pendingApproval = undefined;
+    this.error = undefined;
+
+    // Enter STREAMING so Web Lock stays held and terminal IDLE/ERROR transition emits an event.
+    this.transitionTo(TurnState.STREAMING);
+
+    await this.runReconciliationCore({
+      gen,
+      chatId: context.chatId,
+      turnCountBefore: context.turnCountBefore,
+      userQueryCountBefore: context.userQueryCountBefore,
+      autoApprovedTools: context.autoApprovedTools,
+      allowResend: false,
+      timings: options,
+    });
+  }
+
+  private async runReconciliationCore(params: {
+    gen: number;
+    chatId: string;
+    turnCountBefore: number;
+    userQueryCountBefore: number;
+    autoApprovedTools: AutoApprovedToolLog[];
+    allowResend: boolean;
+    prompt?: string;
+    injector?: PromptInjector;
+    timings?: ReconcileTimingOptions;
+  }): Promise<void> {
+    const hydrationTimeoutMs =
+      params.timings?.hydrationTimeoutMs ?? RELOAD_HYDRATION_TIMEOUT_MS;
+    const settleMs = params.timings?.settleMs ?? RELOAD_HYDRATION_SETTLE_MS;
+    const actionBarWaitMs =
+      params.timings?.actionBarWaitMs ?? RELOAD_ACTION_BAR_WAIT_MS;
+    const pollIntervalMs = params.timings?.pollIntervalMs ?? POLL_STEP_MS;
+
+    const deadline = Date.now() + hydrationTimeoutMs;
     let editorReadySince: number | null = null;
 
     while (Date.now() <= deadline) {
-      if (gen !== this.dispatchGeneration) {
+      if (params.gen !== this.dispatchGeneration || !this.turnActive) {
+        return;
+      }
+
+      if (this.hasStrongActiveDomSignal()) {
+        this.sawActivePhase = true;
+        this.evaluateTick();
         return;
       }
 
       const responseCount = queryAllProbe("modelResponses").count;
-      if (responseCount >= saved.turnCountBefore + 1) {
+      if (responseCount >= params.turnCountBefore + 1) {
         // Response snapshot loaded! Check if it's still active or ready for Markdown extraction.
-        const barDeadline = Date.now() + RELOAD_ACTION_BAR_WAIT_MS;
+        const barDeadline = Date.now() + actionBarWaitMs;
         while (Date.now() <= barDeadline) {
-          if (gen !== this.dispatchGeneration) {
+          if (params.gen !== this.dispatchGeneration || !this.turnActive) {
             return;
           }
           if (this.hasStrongActiveDomSignal()) {
-            // Turn is actively streaming or awaiting tool/approval after reload.
+            // Turn is actively streaming or awaiting tool/approval after reload/detach.
             this.sawActivePhase = true;
             this.evaluateTick();
             return;
@@ -528,10 +894,10 @@ export class TurnFsmController {
           if (hasActionBarWithCopyOnLatestResponse()) {
             break;
           }
-          await sleep(POLL_STEP_MS);
+          await sleep(pollIntervalMs);
         }
 
-        if (gen !== this.dispatchGeneration) {
+        if (params.gen !== this.dispatchGeneration || !this.turnActive) {
           return;
         }
         if (this.hasStrongActiveDomSignal()) {
@@ -541,7 +907,7 @@ export class TurnFsmController {
         }
 
         const extracted = await extractLatestMarkdown();
-        if (gen !== this.dispatchGeneration) {
+        if (params.gen !== this.dispatchGeneration || !this.turnActive) {
           return;
         }
         this.extractedMarkdown = extracted.markdown;
@@ -559,67 +925,104 @@ export class TurnFsmController {
       );
       const userQueryCount = queryAllProbe("userQueries").count;
       const historyLikelyLoaded =
-        saved.turnCountBefore === 0 ||
-        responseCount >= saved.turnCountBefore ||
-        userQueryCount >= saved.userQueryCountBefore;
+        params.turnCountBefore === 0 ||
+        responseCount >= params.turnCountBefore ||
+        userQueryCount >= params.userQueryCountBefore;
 
       if (editorReady && historyLikelyLoaded) {
         if (editorReadySince === null) {
           editorReadySince = Date.now();
         }
-        if (Date.now() - editorReadySince >= RELOAD_HYDRATION_SETTLE_MS) {
+        if (Date.now() - editorReadySince >= settleMs) {
           break;
         }
       }
 
-      await sleep(POLL_STEP_MS);
+      await sleep(pollIntervalMs);
     }
 
-    if (gen !== this.dispatchGeneration) {
+    if (params.gen !== this.dispatchGeneration || !this.turnActive) {
+      return;
+    }
+
+    if (this.hasStrongActiveDomSignal()) {
+      this.sawActivePhase = true;
+      this.evaluateTick();
       return;
     }
 
     const finalResponses = queryAllProbe("modelResponses").count;
-    if (finalResponses >= saved.turnCountBefore + 1) {
+    if (finalResponses >= params.turnCountBefore + 1) {
       const extracted = await extractLatestMarkdown();
-      if (gen !== this.dispatchGeneration) {
+      if (params.gen !== this.dispatchGeneration || !this.turnActive) {
         return;
       }
       this.extractedMarkdown = extracted.markdown;
       this.turnActive = false;
       this.sawActivePhase = false;
+      this.actionBarStableSince = null;
+      this.pendingApproval = undefined;
       this.error = undefined;
       this.transitionTo(TurnState.IDLE);
       return;
     }
 
-    const finalUserQueries = queryAllProbe("userQueries").count;
-    if (finalUserQueries <= saved.userQueryCountBefore) {
-      // Even the user prompt never persisted on server; resend idempotently once.
-      await this.dispatchPromptWithAck(saved.prompt, injector, {
-        preserveReloadAttempted: true,
-        reconciledAfterReload: true,
-        autoApprovedTools: saved.autoApprovedTools,
-        baselineTurnCount: saved.turnCountBefore,
-        baselineUserQueryCount: saved.userQueryCountBefore,
-      });
+    if (params.allowResend && params.injector && params.prompt !== undefined) {
+      const finalUserQueries = queryAllProbe("userQueries").count;
+      if (finalUserQueries <= params.userQueryCountBefore) {
+        // Even the user prompt never persisted on server; resend idempotently once.
+        await this.dispatchPromptWithAck(params.prompt, params.injector, {
+          preserveReloadAttempted: true,
+          reconciledAfterReload: true,
+          autoApprovedTools: params.autoApprovedTools,
+          baselineTurnCount: params.turnCountBefore,
+          baselineUserQueryCount: params.userQueryCountBefore,
+        });
+        return;
+      }
+
+      // Prompt persisted in history, but model response is missing; fail cleanly without duplicating prompt.
+      this.turnActive = false;
+      this.sawActivePhase = false;
+      this.error =
+        "Prompt persisted in chat history after reload without a model response";
+      this.transitionTo(TurnState.ERROR);
       return;
     }
 
-    // Prompt persisted in history, but model response is missing; fail cleanly without duplicating prompt.
+    // Detached reconciliation never resends the prompt.
     this.turnActive = false;
     this.sawActivePhase = false;
-    this.error =
-      "Prompt persisted in chat history after reload without a model response";
+    this.actionBarStableSince = null;
+    this.pendingApproval = undefined;
+    this.error = `Detached turn for chat ${params.chatId} did not produce a new response`;
     this.transitionTo(TurnState.ERROR);
   }
 
   getSnapshot(): TurnSnapshot {
     const parsed = parseGeminiUrl(window.location.href);
-    const title = getCleanPageTitle(parsed.chatId);
+    if (this.turnActive && this.expectedChatId === "pending" && parsed.chatId) {
+      this.expectedChatId = parsed.chatId;
+      this.expectedUrl = parsed.canonicalUrl || window.location.href;
+      this.lastObservedChatId = parsed.chatId;
+    }
+
+    const pinnedChatId =
+      this.expectedChatId && this.expectedChatId !== "pending"
+        ? this.expectedChatId
+        : undefined;
+    const chatId = pinnedChatId ?? parsed.chatId ?? "pending";
+    const url = pinnedChatId
+      ? (this.expectedUrl ??
+        (parsed.chatId === pinnedChatId
+          ? parsed.canonicalUrl || window.location.href
+          : `https://gemini.google.com/app/${pinnedChatId}`))
+      : parsed.canonicalUrl;
+    const title = getCleanPageTitle(chatId === "pending" ? undefined : chatId);
+
     return {
-      chatId: parsed.chatId ?? "pending",
-      url: parsed.canonicalUrl,
+      chatId,
+      url,
       ...(title ? { title } : {}),
       state: this.state,
       previewText: readPreviewText(),
@@ -645,7 +1048,11 @@ export class TurnFsmController {
     injector: PromptInjector,
   ): Promise<void> {
     for (let retry = 0; retry <= MAX_DISPATCH_RETRIES; retry++) {
-      if (gen !== this.dispatchGeneration || !this.turnActive) {
+      if (
+        gen !== this.dispatchGeneration ||
+        !this.turnActive ||
+        this.checkDriftDuringTurn()
+      ) {
         return;
       }
 
@@ -660,6 +1067,14 @@ export class TurnFsmController {
           if (this.state === TurnState.DISPATCHING) {
             this.transitionTo(TurnState.STREAMING);
           }
+          return;
+        }
+
+        if (
+          gen !== this.dispatchGeneration ||
+          !this.turnActive ||
+          this.checkDriftDuringTurn()
+        ) {
           return;
         }
 
@@ -679,7 +1094,11 @@ export class TurnFsmController {
           // Continue to wait/next retry if injection threw transiently.
         }
 
-        if (gen !== this.dispatchGeneration || !this.turnActive) {
+        if (
+          gen !== this.dispatchGeneration ||
+          !this.turnActive ||
+          this.checkDriftDuringTurn()
+        ) {
           return;
         }
       }
@@ -688,7 +1107,11 @@ export class TurnFsmController {
         gen,
         NETWORK_ACK_TIMEOUT_MS,
       );
-      if (gen !== this.dispatchGeneration || !this.turnActive) {
+      if (
+        gen !== this.dispatchGeneration ||
+        !this.turnActive ||
+        this.checkDriftDuringTurn()
+      ) {
         return;
       }
       if (acked) {
@@ -857,9 +1280,17 @@ export class TurnFsmController {
     }
 
     this.reloadAttempted = true;
+    const persistedChatId =
+      this.expectedChatId && this.expectedChatId !== "pending"
+        ? this.expectedChatId
+        : getCurrentChatId();
+    const persistedUrl =
+      this.expectedUrl && persistedChatId !== "pending"
+        ? this.expectedUrl
+        : window.location.href;
     const persisted: WatchdogPersistedState = {
-      chatId: getCurrentChatId(),
-      url: window.location.href,
+      chatId: persistedChatId,
+      url: persistedUrl,
       prompt: this.activePrompt,
       turnCountBefore: this.turnCountBefore,
       userQueryCountBefore: this.userQueryCountBefore,
@@ -877,7 +1308,18 @@ export class TurnFsmController {
       // Best-effort persistence before reload.
     }
 
-    window.location.reload();
+    this.internalReloadPending = true;
+    try {
+      window.dispatchEvent(new Event(CASTOR_ALLOW_UNLOAD_EVENT));
+    } catch {
+      // Ignore event dispatch errors in restricted environments.
+    }
+    try {
+      window.location.reload();
+    } catch (err) {
+      this.internalReloadPending = false;
+      throw err;
+    }
   }
 
   private consumePersistedWatchdogState(): WatchdogPersistedState | null {
@@ -945,7 +1387,7 @@ export class TurnFsmController {
     }
 
     this.lockPending = true;
-    const lockName = `castor:turn-active:${getCurrentChatId()}:${crypto.randomUUID()}`;
+    const lockName = `castor:turn-active:${this.expectedChatId ?? getCurrentChatId()}:${crypto.randomUUID()}`;
     void navigator.locks
       .request(lockName, () => {
         return new Promise<void>((resolve) => {
@@ -1004,17 +1446,33 @@ export class TurnFsmController {
       this.autoContinueCount = 0;
       this.autoContinueInFlight = false;
       this.isCastorManagedPrompt = false;
+      this.networkStreamEofSeen = false;
+      this.locallyDispatchedTurn = false;
     }
 
     this.onStateChange(this.getSnapshot(), previousState);
+
+    if (this.state === TurnState.IDLE || this.state === TurnState.ERROR) {
+      this.expectedChatId = null;
+      this.expectedUrl = null;
+      this.internalReloadPending = false;
+    }
   }
 
   private resetTurnMetadataForManualStart(): void {
+    const currentPreview = readPreviewText();
+    this.anchorExpectedChatFromCurrentUrl();
     this.activePrompt = "";
     this.isCastorManagedPrompt = false;
+    this.networkStreamEofSeen = false;
+    this.locallyDispatchedTurn = false;
+    this.actionBarStableSince = null;
+    this.lastPreviewText = currentPreview;
+    this.lastPreviewChangedAt = Date.now();
     this.dispatchAttempt = undefined;
     this.reconciledAfterReload = undefined;
     this.reloadAttempted = false;
+    this.internalReloadPending = false;
     this.autoApprovedTools = [];
     this.extractedMarkdown = undefined;
     this.error = undefined;
@@ -1024,11 +1482,22 @@ export class TurnFsmController {
   }
 
   private evaluateTick(): void {
+    if (this.checkDriftDuringTurn()) {
+      return;
+    }
+
     const now = Date.now();
 
     void dismissNoticeDialogsIfNeeded(() => {
       this.scheduleTick();
     });
+
+    const currentPreview = readPreviewText();
+    if (currentPreview !== this.lastPreviewText) {
+      this.lastPreviewText = currentPreview;
+      this.lastPreviewChangedAt = now;
+    }
+    const previewStableMs = now - this.lastPreviewChangedAt;
 
     const approvalCard = queryProbe("approvalCard", document, {
       visibleOnly: true,
@@ -1039,19 +1508,81 @@ export class TurnFsmController {
     const stopBtn = queryProbe("stopButton", document, {
       visibleOnly: true,
     }).element;
-    const streamingEl = queryProbe("streamingIndicator", document, {
-      visibleOnly: true,
-    }).element;
+    const streamingSignal = detectStreamingIndicator(
+      this.acknowledgedStaleAriaBusyNodes,
+    );
+    const streamingEl = streamingSignal.element;
     const errorEl = queryProbe("errorBanner", document, {
       visibleOnly: true,
     }).element;
 
-    if (
-      (approvalCard || toolCard || stopBtn || streamingEl) &&
+    if (stopBtn || (streamingEl && !streamingSignal.onlyAriaBusy)) {
+      this.acknowledgedStaleAriaBusyNodes = new WeakSet<Element>();
+    }
+
+    const responses = queryAllProbe("modelResponses");
+    const latestResponse = responses.elements[responses.elements.length - 1];
+    const hasCopyBar = hasActionBarWithCopyOnLatestResponse();
+    const latestHasFooterComplete = Boolean(
+      latestResponse && hasResponseFooterComplete(latestResponse),
+    );
+
+    const isLikelyActiveStart =
+      Boolean(approvalCard || toolCard || stopBtn || streamingEl) &&
       !this.turnActive &&
-      (this.state === TurnState.IDLE || this.state === TurnState.ERROR)
+      (this.state === TurnState.IDLE || this.state === TurnState.ERROR);
+    if (isLikelyActiveStart && (stopBtn || !streamingSignal.onlyAriaBusy)) {
+      this.resetTurnMetadataForManualStart();
+    }
+
+    if (
+      approvalCard ||
+      toolCard ||
+      stopBtn ||
+      (streamingEl && !streamingSignal.onlyAriaBusy)
+    ) {
+      this.actionBarStableSince = null;
+    } else if (hasCopyBar) {
+      if (this.actionBarStableSince === null) {
+        this.actionBarStableSince = now;
+      }
+    } else {
+      this.actionBarStableSince = null;
+    }
+
+    const actionBarStableMs =
+      this.actionBarStableSince !== null ? now - this.actionBarStableSince : 0;
+    const latestResponseHasCompleteMarker =
+      latestHasFooterComplete ||
+      (hasCopyBar && actionBarStableMs >= ACTION_BAR_STABLE_MS);
+
+    const staleAriaBusyOverride =
+      !stopBtn &&
+      !approvalCard &&
+      !toolCard &&
+      streamingSignal.onlyAriaBusy &&
+      (this.networkStreamEofSeen ||
+        (!this.locallyDispatchedTurn &&
+          previewStableMs >= PASSIVE_PREVIEW_STABLE_MS)) &&
+      latestResponseHasCompleteMarker;
+
+    const effectiveStreamingEl = staleAriaBusyOverride ? null : streamingEl;
+
+    if (
+      (approvalCard || toolCard || stopBtn || effectiveStreamingEl) &&
+      !this.turnActive &&
+      (this.state === TurnState.IDLE || this.state === TurnState.ERROR) &&
+      !isLikelyActiveStart
     ) {
       this.resetTurnMetadataForManualStart();
+    } else if (
+      effectiveStreamingEl &&
+      isLikelyActiveStart &&
+      streamingSignal.onlyAriaBusy
+    ) {
+      const savedStableSince = this.actionBarStableSince;
+      this.resetTurnMetadataForManualStart();
+      this.actionBarStableSince = savedStableSince;
     }
 
     if (approvalCard) {
@@ -1071,11 +1602,19 @@ export class TurnFsmController {
         this.pendingApproval = info;
         this.transitionTo(TurnState.WAITING_APPROVAL);
 
+        const evalGen = this.dispatchGeneration;
+        const evalChatId =
+          this.expectedChatId && this.expectedChatId !== "pending"
+            ? this.expectedChatId
+            : getCurrentChatId();
         void evaluateAndHandleApproval(
-          getCurrentChatId(),
+          evalChatId,
           approvalCard,
           info,
         ).then((result) => {
+          if (evalGen !== this.dispatchGeneration || !this.turnActive) {
+            return;
+          }
           if (result.log) {
             this.autoApprovedTools.push(result.log);
           }
@@ -1116,10 +1655,12 @@ export class TurnFsmController {
       return;
     }
 
-    if (stopBtn || streamingEl) {
+    if (stopBtn || effectiveStreamingEl) {
       this.turnActive = true;
       this.sawActivePhase = true;
-      this.actionBarStableSince = null;
+      if (stopBtn || !streamingSignal.onlyAriaBusy) {
+        this.actionBarStableSince = null;
+      }
       this.pendingApproval = undefined;
       this.error = undefined;
       this.resolveAttemptWaiter(true);
@@ -1145,24 +1686,36 @@ export class TurnFsmController {
       return;
     }
 
-    // All active indicators (stop/streaming, approval, tool execution) are absent.
+    // All active indicators (stop/streaming, approval, tool execution) are absent,
+    // or lingering aria-busy="true" was overridden by completion markers.
     if (this.turnActive || this.state !== TurnState.IDLE) {
-      const currentCount = queryAllProbe("modelResponses").count;
-      const currentPreview = readPreviewText();
+      const currentCount = responses.count;
       const responseProgressed =
         this.sawActivePhase ||
         currentCount > this.baselineResponseCount ||
         (currentPreview.length > 0 &&
           currentPreview !== this.baselinePreviewText);
 
-      if (responseProgressed && hasActionBarWithCopyOnLatestResponse()) {
+      const readyViaActionBar =
+        hasCopyBar &&
+        this.actionBarStableSince !== null &&
+        now - this.actionBarStableSince >= ACTION_BAR_STABLE_MS;
+      const readyViaStaleOverride =
+        staleAriaBusyOverride && latestResponseHasCompleteMarker;
+
+      if (responseProgressed && (hasCopyBar || readyViaStaleOverride)) {
         this.disarmStallWatchdog();
         this.resolveAttemptWaiter(true);
-        if (this.actionBarStableSince === null) {
+        if (hasCopyBar && this.actionBarStableSince === null) {
           this.actionBarStableSince = now;
         }
-        if (now - this.actionBarStableSince >= ACTION_BAR_STABLE_MS) {
-          const latestPreviewText = readPreviewText();
+        if (readyViaActionBar || readyViaStaleOverride) {
+          if (staleAriaBusyOverride) {
+            for (const el of streamingSignal.ariaBusyElements) {
+              this.acknowledgedStaleAriaBusyNodes.add(el);
+            }
+          }
+          const latestPreviewText = currentPreview;
           const injector = this.defaultInjector ?? this.lastInjector;
           if (
             injector &&

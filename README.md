@@ -1,57 +1,88 @@
 # Castor — Gemini Web MCP Bridge
 
-Castor 通过 **Chrome MV3 扩展** 与 **本地 Node Daemon** 将登录态下的 Gemini Web（`https://gemini.google.com/`）桥接为标准 **MCP Server（`castor-gemini-mcp`）**，让 Claude Code、Cursor、Claude Desktop、Codex CLI 等 Agent 客户端可以直接驱动 Gemini Web 并回收完整 Markdown 结果。
-
-## 核心特性
-
-- **双传输 MCP 桥接**：原生支持 **stdio**（默认）与 **Streamable HTTP（`/mcp`）+ SSE（`/sse`）**，提供 `castor_chat`、`castor_inspect`、`castor_find_chats` 三个标准工具。
-- **Leader / Proxy WS 多路复用**：首个进程作为 Leader Daemon 监听 `ws://127.0.0.1:18960` 持有扩展连接，后续启动的 MCP 客户端或 CLI 自动降级为 WS Proxy 复用同一浏览器会话。
-- **策略驱动的工具自动审批（`policy.json`）**：识别 Gemini Web 中的 MCP 工具审批卡，只读工具（含 `*search*`、`*read*`、`*codemode*` 等）自动放行，高危/写入工具挂起为 `needs_human_approval` 交由人工确认；支持修改后热重载。
-- **智能自动 `"继续"`（Auto-Continue）**：检测到 Gemini 提示“回复继续”时自动注入 `"继续"`（最多 5 轮），并延迟 `IDLE` 转换，确保 MCP 调用方一次性拿到最终完整回答（同时支持 Castor 调度与网页手动对话）。
-- **休息提醒弹窗自动关闭**：自动识别并关闭 Gemini 网页弹出的“休息一下 / Take a break”提示弹窗，不误触任何审批弹窗。
-- **原始 Markdown 提取与诊断 CLI**：通过拦截复制按钮剪贴板写入获取无损 Markdown，内置 `pnpm castor:cli` 工具用于状态检查、会话检索、`policy.json` 测试与 DOM 选择器校准。
+Castor 通过 **Chrome MV3 扩展** 与 **本地 Node Daemon**，将已登录的 Gemini Web（`https://gemini.google.com/`）桥接为标准 **MCP Server（`castor-gemini-mcp`）**，让 Claude Code、Cursor、Claude Desktop、Codex CLI 等 Agent 客户端可以直接调用 Gemini Web 并回收无损 Markdown 结果。
 
 ---
 
-## 1. 这个东西怎么用？（快速开始）
+## 双层 MCP 架构链路
 
-### 1.1 环境要求与构建
+请注意区分系统中的**两层 MCP**：Castor **对外暴露给本地 Agent 的 MCP Server**，以及 **Gemini Web 页面内部挂载的第三方 MCP 工具**。
 
-要求：Node.js `>= 20.0.0`、pnpm `>= 9.0.0`、Chrome / Chromium 浏览器。
+```text
++-------------------------------------------------------------------+
+| [Layer A] Castor 对外暴露的 MCP Server (castor-gemini-mcp)          |
+|   Claude Code / Cursor / Claude Desktop / Codex CLI / HTTP Client |
++-----------------+-------------------------------+-----------------+
+                  | stdio                         | HTTP/SSE (:18961)
+                  v                               | /mcp, /sse, /health
+         (Proxy 客户端或 Leader)                   |
+                  | ws://127.0.0.1:18960          |
+                  v                               v
++-------------------------------------------------------------------+
+| @castor/server (Leader Daemon, ws://127.0.0.1:18960)              |
+|  - 暴露 MCP Tools: castor_chat / castor_inspect / castor_find_chats |
+|  - 策略引擎: policy.json (mtime 热重载) -> allow / ask / deny      |
+|  - 会话索引: <repo_root>/.castor-chats.json (模块路径锚定)          |
++---------------------------------+---------------------------------+
+                                  | WebSocket (127.0.0.1:18960)
+                                  v
++-------------------------------------------------------------------+
+| Chrome MV3 扩展 (packages/extension/dist)                          |
+|  - Unified Tab Orchestrator: 人工+MCP 全量接管、5 标签页 LRU+5m GC  |
+|  - Cross-Device Sync Sentinel: 窗口聚焦(15s冷却)+90s侧边栏同步     |
+|  - Prompt 注入、状态机、自动"继续"(最多5轮)、复制拦截提取 Markdown   |
++---------------------------------+---------------------------------+
+                                  | DOM / Clipboard / Debugger Click
+                                  v
++-------------------------------------------------------------------+
+| [Layer B] Gemini Web 页面内部挂载的第三方 MCP 工具                  |
+|  https://gemini.google.com/                                       |
+|  - Gemini 调用第三方 MCP 工具时弹出审批卡                           |
+|  - Castor 依据 policy.json 自动放行只读工具，或挂起交由人工点击审批    |
++-------------------------------------------------------------------+
+```
+
+---
+
+## 快速开始（3 步跑通）
+
+环境要求：Node.js `>= 20.0.0`、pnpm `>= 9.0.0`（或 npm）、Chrome / Chromium 浏览器。
+
+### 第 1 步：安装依赖并构建
 
 ```bash
 git clone https://github.com/xrsec/Castor.git
 cd Castor
 pnpm install
-pnpm build
+pnpm build        # 或 npm run build
 ```
 
-可选类型检查与自测：
+### 第 2 步：加载扩展并登录 Gemini
+
+1. 打开 Chrome 地址栏 `chrome://extensions/`，开启右上角 **开发者模式（Developer mode）**。
+2. 点击 **加载已解压的扩展程序（Load unpacked）**，选择构建产物目录：
+   `/path/to/Castor/packages/extension/dist`
+3. 打开并登录 `https://gemini.google.com/`（扩展会自动连接本地 `ws://127.0.0.1:18960`）。
+
+> 提示：修改扩展源码或 `packages/extension/src/dom/selectors.ts` 后，需重新运行 `pnpm build`，在 `chrome://extensions/` 点击扩展卡片的 **刷新（Reload）**，并刷新 Gemini 标签页。
+
+### 第 3 步：启动服务并验证连接闭环
+
+启动常驻 HTTP/SSE 后端：
 
 ```bash
-pnpm typecheck
-pnpm test
+pnpm start:http
+# 或 npm run start:http
 ```
 
-### 1.2 加载 Chrome MV3 扩展
-
-1. 确认已完成 `pnpm build`，构建产物位于 `packages/extension/dist/`（包含 `manifest.json`、`background.js`、`content-main.js`、`content-isolated.js`）。
-2. 在 Chrome 地址栏打开 `chrome://extensions/`，开启右上角 **开发者模式（Developer mode）**。
-3. 点击 **加载已解压的扩展程序（Load unpacked）**，选择仓库内的目录：
-   `/path/to/Castor/packages/extension/dist`
-4. 打开并登录 `https://gemini.google.com/`。扩展 Service Worker 会自动连接到本地 Daemon WebSocket（硬编码连接 `ws://127.0.0.1:18960`）。
-
-> 提示：修改扩展源码或 `packages/extension/src/dom/selectors.ts` 后，需重新执行 `pnpm build`，并在 `chrome://extensions/` 点击扩展卡片的 **刷新（Reload）**，再刷新 Gemini 标签页。
-
-### 1.3 验证连接状态
-
-任意终端或 MCP 客户端拉起 Daemon 后（或先单独启动 `node /path/to/Castor/packages/server/dist/index.js --http`），运行：
+另开终端检查扩展连接状态与当前 Gemini 标签页：
 
 ```bash
 pnpm castor:cli status
+# 或 npm run castor:cli -- status
 ```
 
-确认输出中扩展已连接且可见已打开的 Gemini 标签页后，即可发一条测试消息：
+确认输出中包含 `extensionConnected: true` 且列出已打开的 Gemini 标签页后，即可完成一次端到端测试：
 
 ```bash
 pnpm castor:cli chat "Hello Gemini" --timeout 90
@@ -59,52 +90,51 @@ pnpm castor:cli chat "Hello Gemini" --timeout 90
 
 ---
 
-## 2. MCP 怎么配置？
+## 命令速查表
 
-`@castor/server`（MCP 服务名 `castor-gemini-mcp`）支持 **stdio（默认）** 与 **HTTP / SSE（`--http`）** 两种模式：
+根目录 `package.json` 封装了日常启动、开发调试与诊断脚本（均同时支持 `pnpm <script>` 与 `npm run <script>`）：
 
-- **stdio 模式**：适合 Claude Code、Cursor、Claude Desktop、Codex CLI 等直接拉起子进程；多个客户端同时拉起时会自动通过 `18960` 进行 Leader/Proxy 复用。
-- **HTTP / SSE 模式**：使用 `--http`（或设置 `CASTOR_HTTP_PORT`）默认监听 `http://127.0.0.1:18961`，提供 `/mcp`（Streamable HTTP）、`/sse` + `/messages`（旧版 SSE）与 `/health` 健康检查。
+| `pnpm` 命令 | `npm run` 命令 | 实际行为 | 监听端口 | 适用场景 |
+|---|---|---|---|---|
+| `pnpm build` | `npm run build` | 全量构建各子包，生成 `dist`（含 `packages/extension/dist`） | 无 | 首次安装、拉取更新或改动源码后编译 |
+| `pnpm start:http` | `npm run start:http` | 运行编译产物 `packages/server/dist/index.js --http` | `127.0.0.1:18960` (WS)<br>`127.0.0.1:18961` (HTTP/SSE) | **日常使用推荐**：稳定常驻 HTTP/SSE MCP 后端 |
+| `pnpm dev:http` | `npm run dev:http` | 以 `tsx watch` 运行 `src/index.ts --http` | `127.0.0.1:18960` (WS)<br>`127.0.0.1:18961` (HTTP/SSE) | **仅限开发服务端**：源码热重载调试 |
+| `pnpm start` | `npm run start` | 以 stdio 模式启动编译后的 MCP 后端（Leader 或 Proxy） | `127.0.0.1:18960` (WS)<br>无 `18961` HTTP 端口 | stdio 客户端按需拉起或本地标准流调试 |
+| `pnpm castor:cli <cmd>` | `npm run castor:cli -- <cmd>` | 运行诊断 CLI（连接 `18960`；`eval-policy` 等支持离线） | 无常驻监听 | 状态检查、发消息、查历史、`dump-dom`、`eval-policy` |
+| `pnpm typecheck` | `npm run typecheck` | 全仓库 TypeScript 静态类型检查 | 无 | 代码修改后的类型校验 |
+| `pnpm test` | `npm run test` | 运行 `@castor/server` 单元测试 | 无 | 验证策略引擎、配置与核心逻辑无回归 |
 
-### stdio 模式快速配置（`.mcp.json` / `mcp.json` / `claude_desktop_config.json`）
+> **`start:http` 与 `dev:http` 的关键区别**：
+> - `pnpm start:http` 直接运行已编译产物，进程稳定常驻，日常推荐长期开启。
+> - `pnpm dev:http` 基于 `tsx watch` 监听文件变化，**每次改动代码都会自动重启进程并断开当前活跃的 MCP/SSE 会话与 Chrome 扩展 WS 连接**，仅用于开发 `@castor/server`；调试完成后建议切回 `pnpm build && pnpm start:http`。
 
-```json
-{
-  "mcpServers": {
-    "castor": {
-      "command": "node",
-      "args": [
-        "/path/to/Castor/packages/server/dist/index.js"
-      ],
-      "env": {
-        "CASTOR_POLICY_PATH": "/path/to/Castor/policy.json"
-      }
-    }
-  }
-}
-```
+---
 
-Claude Code 也可以一行命令添加：
+## 模式选型与数据存储
 
-```bash
-claude mcp add --transport stdio castor \
-  --env CASTOR_POLICY_PATH=/path/to/Castor/policy.json \
-  -- node /path/to/Castor/packages/server/dist/index.js
-```
+### 1. 常驻 HTTP/SSE 模式 vs 按需 stdio 模式
 
-### HTTP / SSE 模式快速配置
+- **常驻 HTTP/SSE 模式（日常推荐）**：先执行 `pnpm start:http`，在客户端配置 `http://127.0.0.1:18961/mcp`（或旧版 SSE `http://127.0.0.1:18961/sse`）。适合 Claude Code、Cursor 等多客户端同时接入，扩展连接常驻不断开，可用 `curl -s http://127.0.0.1:18961/health` 随时探活。
+- **按需 stdio 模式**：在客户端直接配置命令 `node /path/to/Castor/packages/server/dist/index.js`。无需提前在终端常驻后台进程，由客户端随启随关，适合单客户端轻量使用或仅支持 stdio 的客户端（如 Claude Desktop）。
 
-先启动 HTTP/SSE 服务：
+### 2. Leader / Proxy（`18960`）多路复用
 
-```bash
-node /path/to/Castor/packages/server/dist/index.js --http --http-port 18961
-```
+- 无论通过 `pnpm start:http`、`pnpm start` 还是客户端 stdio 拉起，**首个进程**会作为 **Leader Daemon** 绑定 `ws://127.0.0.1:18960`（`LocalDaemonBridge`），独占持有来自 Chrome 扩展的 WebSocket 连接。
+- 后续启动的其他 MCP 客户端或 `castor:cli` 遇到 `18960` 端口已占用（`EADDRINUSE`）时，会自动降级为 **Proxy 模式**（`WsProxyBridge`）连入 `127.0.0.1:18960`，透明复用同一浏览器扩展会话，无需人工切换配置。
 
-健康检查与客户端配置：
+### 3. 唯一 `.castor-chats.json` 落盘锚定
 
-```bash
-curl -s http://127.0.0.1:18961/health
-```
+`@castor/server` 默认通过模块自身路径（`import.meta.url`）将 `policy.json` 解析到仓库根目录 `<repo_root>/policy.json`（与调用进程的工作目录 `cwd` 无关），并将会话索引文件 `.castor-chats.json` 锚定在 `policy.json` 同级的 `<repo_root>/.castor-chats.json`（除非显式传入 `--history` 或 `CASTOR_HISTORY_PATH`）。
+
+因此，**在不同项目目录通过 stdio、HTTP/SSE 或 `castor:cli` 启动，读写的始终是同一份 `<repo_root>/.castor-chats.json`**，不会分裂产生两份数据。
+
+---
+
+## MCP 快速接入与核心用法
+
+### 快速配置示例
+
+**Streamable HTTP（先运行 `pnpm start:http`）**：
 
 ```json
 {
@@ -116,154 +146,100 @@ curl -s http://127.0.0.1:18961/health
 }
 ```
 
-> 仅支持旧版 SSE 的客户端请将 URL 设为 `http://127.0.0.1:18961/sse`。
-> 完整配置（含 **Claude Code、Cursor、Claude Desktop、Codex CLI TOML** 与全量环境变量说明）请参阅 **[docs/MCP_GUIDE.md](docs/MCP_GUIDE.md)**。
+> 仅支持旧版 SSE 的客户端请将 URL 设为 `http://127.0.0.1:18961/sse`；健康检查端点为 `http://127.0.0.1:18961/health`。
 
----
+**stdio 模式（按需拉起）**：
 
-## 3. MCP 专属说明
+```json
+{
+  "mcpServers": {
+    "castor": {
+      "command": "node",
+      "args": ["/path/to/Castor/packages/server/dist/index.js"]
+    }
+  }
+}
+```
 
-### 3.1 暴露的 MCP Tools
+> **完整多客户端配置与详细指南**：Claude Code / Cursor / Claude Desktop / Codex CLI（TOML）完整模板、CLI 参数与环境变量全表、状态机详细映射、自动 `"继续"` 与休息弹窗机制、以及 Agent Skill（`skills/castor-gemini-mcp/SKILL.md`）安装方法，请统一参阅 **[docs/MCP_GUIDE.md](docs/MCP_GUIDE.md)**。
 
-| Tool 名称 | 用途 | 主要参数 |
+### 暴露的 MCP Tools 与调用准则
+
+| Tool 名称 | 用途 | 关键参数 |
 |---|---|---|
-| `castor_chat` | 发送 Prompt（新建或续接会话），自动执行只读工具策略并等待完成 | `prompt`, `chat_id?`, `account_index?`, `wait_timeout_sec?`（默认 `90`） |
-| `castor_inspect` | 检查指定会话当前轮次状态、预览文本、Markdown 与待审批工具信息 | `chat_id`, `wait_until_idle_sec?`（默认 `0`） |
-| `castor_find_chats` | 在已打开标签页和 Gemini 侧边栏历史中检索对话 | `query?`, `limit?`（默认 `20`） |
+| `castor_chat` | 发送 Prompt（新建或续接会话），自动执行只读策略并等待或异步派发 | `prompt`, `chat_id?`, `account_index?`, `wait_timeout_sec?`（默认 `90`）, `wait_for_completion?`（默认 `true`）, `ephemeral?`（默认 `false`） |
+| `castor_inspect` | 查询、缓存读取或阻塞等待指定会话进入终态，返回状态与 Markdown | `chat_id`, `wait_until_idle_sec?`（默认 `0`）, `force_refresh?`（默认 `false`） |
+| `castor_find_chats` | 在已打开标签页、本地缓存与云端历史中检索会话并获取 `chat_id` 与状态提示 | `query?`, `account_index?`, `limit?`（默认 `20`）, `sync_cloud?`（默认 `true`） |
 
-### 3.2 返回状态与标准调用 SOP
+核心参数与返回状态说明：
+- **冷启动快速异步派发 & 阅后即焚（`castor_chat`）**：设 `wait_for_completion: false` 时可在扩展接受 Prompt 后立即返回 `status: "dispatched"`；设 `ephemeral: true`（默认 `false`）会在提取完 Markdown 后自动关闭后台标签页，适合一次性查询。
+- **离线缓存秒回 & 强制刷新（`castor_inspect`）**：标签页已关闭时，默认 `force_refresh: false` 直接秒回本地缓存；若需读取用户刚在移动端/网页端更新的轮次，传入 `force_refresh: true` 重新加载或重开标签页拉取最新云端内容。
+- **状态提示（`castor_find_chats`）**：`sync_cloud` 默认 `true`（合并云端侧边栏检索），每条会话附带状态提示（`TurnState` 实时态 / `closed_cached` 本地缓存 / `cloud_only` 仅云端）。
 
-`castor_chat` 与 `castor_inspect` 均返回结构化 JSON，核心 `status` 有 4 种取值：
+`castor_chat` / `castor_inspect` 返回的 `status` 包含 5 种状态：
+- `completed`：本轮结束（含最多 5 轮的自动 `"继续"`），优先取 `markdown`，缺失时回退 `preview_text`。
+- `dispatched`：已异步派发（`wait_for_completion: false`），后续仅在需要回收结果时再调用 `castor_inspect`。
+- `timeout`：仍在生成或执行工具；**严禁重发 `castor_chat`**，请改用 `castor_inspect(chat_id, wait_until_idle_sec=45)` 接力等待。
+- `needs_human_approval`：命中 `ask` / `deny` 规则等待人工操作；**严禁重发 `castor_chat`**，引导用户在 `url` 页面点击确认后调用 `castor_inspect` 回收结果。
+- `error`：读取 `error` 并先用 `pnpm castor:cli status` 核实页面或扩展连接状态。
 
-| `status` | 含义 | 标准处理 SOP |
-|---|---|---|
-| `completed` | 本轮已结束（含已自动完成的 `"继续"` 轮次） | 优先读取 `markdown`，缺失时回退 `preview_text`；记录 `chat_id` 用于多轮续接 |
-| `timeout` | 等待超时，Gemini 仍在生成或执行工具 | **不要重发 `castor_chat`**（会造成重复提问）；使用 `castor_inspect(chat_id, wait_until_idle_sec=45)` 接力等待 |
-| `needs_human_approval` | 命中 `ask` / `deny` 规则，等待人工点击审批 | **不要重发 `castor_chat`**；展示 `pending_approval` 与 `url` 引导用户在页面手动审批，完成后调用 `castor_inspect(chat_id, wait_until_idle_sec=30)` |
-| `error` | 派发失败、页面报错或连接断开 | 读取 `error` 字段，先用 `pnpm castor:cli status` 或 `castor_inspect` 核实页面状态 |
+### 统一标签页编排与跨设备同步
 
-### 3.3 服务参数、行为与 Agent Skill
+- **Unified Tab Orchestrator（统一标签页编排器）**：
+  - **全量接管与持久化**：同时接管人工打开与 MCP 调度的 Gemini 标签页，状态持久化至 `chrome.storage.session`，抵御 MV3 Service Worker 休眠。
+  - **零丢包切换（Busy Demote / Idle Promote）**：运行中的标签页忙碌时降级保留而不打断生成，空闲标签页按需提升复用；配合全局单 `chatId` 胜者选举（Survivor-Election）去重，确保 1-Chat-1-Tab 隔离。
+  - **后台池容量与自动恢复**：后台标签池默认 5 个标签页 LRU 上限（支持忙碌期弹性超载），并由 5 分钟 TTL 定时 GC（`chrome.alarms`）回收长期空闲页；轮次进行中若标签页意外关闭，支持每轮一次自动重生（Auto-Respawn），并通过侧边栏活跃会话自动感知同步切换。
+- **Cross-Device Sync Sentinel（跨设备同步哨兵）**：
+  - 通过 **窗口聚焦检测（15s 冷却） + 90s 低频侧边栏巡检** 感知用户在手机或其它设备新产生的对话并持久化至本地历史。
+  - 当检测到远端有新轮次且本地对应标签页输入框草稿为空时，自动重载陈旧标签页（Stale Tab）并触发缓存失效，避免漏读移动端最新消息。
+- **HTTP `/mcp` 404 会话自愈**：使用 Streamable HTTP（`http://127.0.0.1:18961/mcp`）时，若因服务端重启导致 `mcp-session-id` 失效并返回 HTTP `404`，支持客户端自动重新握手建连。
 
-- **CLI 启动参数与环境变量**：支持 `--host`/`CASTOR_WS_HOST`、`--port`/`CASTOR_WS_PORT`、`--policy`/`CASTOR_POLICY_PATH`、`--history`/`CASTOR_HISTORY_PATH`、`--account`/`CASTOR_ACCOUNT_INDEX`、`--http`、`--http-port`/`CASTOR_HTTP_PORT`。
-- **智能自动 `"继续"` & 弹窗清理**：在操作栏稳定 `800ms` 后自动识别“请回复继续”场景并最多续接 5 轮；自动关闭休息提醒弹窗，确保长任务无人值守跑通。
-- **Agent Skill**：仓库在 [`skills/castor-gemini-mcp/SKILL.md`](skills/castor-gemini-mcp/SKILL.md) 提供了配套 Skill，可软链接到 `~/.claude/skills/` 或 `~/.codex/skills/`，让 Agent 自动遵守上述 MCP 编排 SOP。
+### `policy.json` 自动审批与常用诊断命令
 
-更多细节请参阅 **[docs/MCP_GUIDE.md](docs/MCP_GUIDE.md)**。
+仓库根目录 [`policy.json`](policy.json) 控制对 Gemini 内部第三方 MCP 工具审批卡的决策，支持按文件 `mtime` **热重载**（首条命中优先，未命中默认 `"ask"`）：
+- `deny`：高危破坏性操作（如 `*drop*`）。
+- `ask`：写入/修改/执行/删除类操作（如 `*delete*`、`*write*`、`*edit*`、`*exec*`、`*shell*`、`*run*` 等），挂起交由人工确认。
+- `allow`：只读与安全查询工具（如 `*search*`、`*list*`、`*get*`、`*read*`、`*find*`、`*query*`、`*grep*`、`*codemode*` 等），自动点击放行。
 
----
-
-## 4. `pnpm castor:cli` 诊断命令全览
-
-在 Daemon 运行期间（`eval-policy` 与无 Daemon 时的 `history` 可离线运行），可通过根目录脚本 `pnpm castor:cli` 进行联调与排查：
+常用 `castor:cli` 诊断命令：
 
 ```bash
-# 查看 Daemon、扩展连接状态与当前标签页
-pnpm castor:cli status
-
-# 发送一条消息（新建或续接会话）
-pnpm castor:cli chat "Hello Gemini" --timeout 90
-pnpm castor:cli chat "继续上文" --chat <chatId> --account 0
-
-# 检查指定会话状态与 Markdown 输出
-pnpm castor:cli inspect <chatId> --wait 10
-
-# 搜索或列出 Gemini 会话
-pnpm castor:cli find "MCP" --limit 10
-
-# 查看最近会话历史（优先从 Daemon 获取，失败时回退读取本地 .castor-chats.json）
-pnpm castor:cli history --limit 20
-
-# 导出当前或指定 Gemini 页面 DOM 探针匹配结果（用于校准 selectors.ts）
-pnpm castor:cli dump-dom
-pnpm castor:cli dump-dom --chat <chatId>
-pnpm castor:cli dump-dom --url "https://gemini.google.com/app/<chatId>"
-
-# 本地离线测试 policy.json 规则命中情况（无需启动 Daemon）
-pnpm castor:cli eval-policy github search_repositories
+pnpm castor:cli status                                    # 检查 Daemon、扩展与标签页状态
+pnpm castor:cli find "MCP" --limit 10                     # 搜索 Gemini 会话
+pnpm castor:cli inspect <chatId> --wait 10                # 检查或等待会话完成
+pnpm castor:cli history --limit 20                        # 查看本地 .castor-chats.json 历史
+pnpm castor:cli eval-policy github search_repositories     # 离线测试 policy.json 规则命中
+pnpm castor:cli dump-dom                                  # 导出页面 DOM 探针状态（校准 selectors.ts）
 ```
 
-通用全局选项：
-- `--host <host>`：Daemon WS 主机（默认 `127.0.0.1`）
-- `--port <port>`：Daemon WS 端口（默认 `18960`）
-- `--policy <path>`：指定 `policy.json` 路径
-- `--history <path>`：指定 `.castor-chats.json` 路径
-- `-h, --help`：显示帮助信息
+> 若 Gemini 页面改版导致无法定位输入框、回复正文或审批按钮，可运行 `pnpm castor:cli dump-dom` 检查失效探针，在 `packages/extension/src/dom/selectors.ts` 头部补充新选择器并执行 `pnpm build`、重载扩展即可。
 
 ---
 
-## 5. `policy.json` 工具审批策略
+## 目录结构
 
-`policy.json` 控制扩展检测到 Gemini MCP 工具审批卡片时是否自动放行，支持按文件 `mtime` **热重载**：
-
-- `version`：固定为 `1`。
-- `defaultDecision`：未命中任何规则时的兜底决策，默认 `"ask"`（可选 `"allow"` / `"ask"` / `"deny"`）。
-- `rules`：按数组顺序 **首条命中优先（first-match wins）**，对 `serverPattern` 与 `toolPattern` 执行大小写不敏感的通配符匹配（`*` 匹配任意字符、`?` 匹配单字符）。
-
-仓库默认 [`policy.json`](policy.json) 规则概览：
-1. **显式拒绝（`deny`）**：`*drop*`。
-2. **人工确认（`ask`）**：`*delete*`、`*remove*`、`rm` / `rm_*` / `*_rm` / `*_rm_*` / `rm-*` / `*-rm`、`*write*`、`*edit*`、`*exec*`、`*shell*`、`*bash*`、`run` / `run_*` / `*_run` / `*_run_*` / `run-*` / `*-run`、`*update*`、`*create*`。
-3. **自动放行（`allow`）**：`*search*`、`*list*`、`*get*`、`*read*`、`*find*`、`*query*`、`*fetch*`、`*inspect*`、`dir` / `dir_*` / `*_dir`、`cat` / `cat_*`、`*grep*`、`*codemode*`。
-
-验证规则命中：
-
-```bash
-pnpm castor:cli eval-policy <serverName> <toolName> [rawText]
+```text
+Castor/
+├── packages/
+│   ├── server/                   # @castor/server：MCP Server (stdio + HTTP/SSE)、Leader/Proxy WS Bridge、Policy 引擎与 CLI
+│   ├── extension/                # @castor/extension：Chrome MV3 扩展源码（构建产物输出至 packages/extension/dist）
+│   └── shared/                   # @castor/shared：跨进程协议类型、WS 常量与公共工具
+├── policy.json                   # Gemini 内部第三方 MCP 工具的自动审批策略（支持 mtime 热重载）
+├── skills/
+│   └── castor-gemini-mcp/        # 配套 Agent Skill（SKILL.md）
+└── docs/
+    └── MCP_GUIDE.md              # 多客户端完整配置模板、环境变量全表、FSM/SOP 与 Skill 安装指南
 ```
 
 ---
 
-## 6. `selectors.ts` 校准与故障排查
+## 安全边界与运行前提
 
-Gemini Web 前端改版可能导致扩展无法定位输入框、发送按钮、回复正文或工具审批卡片，可通过 `dump-dom` 探针快速校准。
-
-### 6.1 运行 `dump-dom` 探针
-
-```bash
-pnpm castor:cli dump-dom
-# 或指定会话 ID / URL
-pnpm castor:cli dump-dom --chat <chatId>
-pnpm castor:cli dump-dom --url "https://gemini.google.com/app/<chatId>"
-```
-
-底层调用链路为 `castor.debug_dump_dom` -> `ext.debugDumpDom` -> `collectDebugDumpDom()`，返回 `{ url, title, probes }`。每个探针包含 `matched`、`strategy`、`count` 与 `sampleHtml`。
-
-### 6.2 `PROBE_SELECTORS` 探针清单
-
-所有探针定义在 `packages/extension/src/dom/selectors.ts` 的 `PROBE_SELECTORS` 中，按数组顺序依次尝试：
-
-| ProbeName | 作用 |
-|---|---|
-| `inputEditor` | Prompt 输入框（优先解析 `contenteditable` / `textarea`） |
-| `sendButton` | 发送按钮 |
-| `stopButton` | 生成过程中的停止按钮 |
-| `userQueries` | 用户消息容器列表（用于校验请求是否已提交及重载对齐） |
-| `modelResponses` | 模型回复消息容器列表 |
-| `responseTextBody` | 回复正文 Markdown / 文本容器 |
-| `responseActionBar` | 回复底部操作栏（稳定判定依据） |
-| `copyButton` | 复制按钮（用于触发剪贴板拦截提取原始 Markdown） |
-| `streamingIndicator` | 流式生成中指示器 |
-| `toolExecutionCard` | 工具执行中卡片 |
-| `approvalCard` | MCP 工具审批弹窗 / 卡片 |
-| `approvalAllowButton` | 审批卡片内的允许 / 批准按钮 |
-| `errorBanner` | 页面错误提示横幅 |
-| `sidebarChatLinks` | 侧边栏会话链接（提取 `/app/<chatId>`） |
-| `sidebarNavSwitches` | 侧边栏展开/收起切换按钮 |
-| `searchInput` | 历史搜索输入框 |
-| `searchResults` | 搜索结果链接列表 |
-
-### 6.3 校准步骤
-
-1. 在目标状态的 Gemini 页面执行 `pnpm castor:cli dump-dom`，定位 `matched: false` 或命中错误元素的探针。
-2. 在 Chrome DevTools 检查对应元素的稳定属性（优先顺序：`data-test-id` > `aria-label` > 自定义组件标签如 `model-response` > 类名）。
-3. 将新选择器**前置追加**到 `packages/extension/src/dom/selectors.ts` 对应 `ProbeName` 数组头部（保留原有后备选择器）。
-4. 执行 `pnpm build`，在 `chrome://extensions/` 重新加载扩展并刷新 Gemini 标签页，再次运行 `pnpm castor:cli dump-dom` 确认 `matched: true`。
-
-### 6.4 常见问题排查
-
-- **`status` 显示扩展未连接**：确认已加载 `packages/extension/dist`，至少打开了一个 `https://gemini.google.com/` 标签页。注意扩展在 `packages/extension/src/background/wsClient.ts` 中硬编码连接 `ws://127.0.0.1:18960`，请确保 Daemon 监听在 `18960` 端口且未被防火墙或异常进程占用。
-- **审批卡未自动放行**：先运行 `pnpm castor:cli eval-policy <server> <tool>` 确认决策为 `allow`；再用 `dump-dom` 检查 `approvalCard` 与 `approvalAllowButton` 是否命中，以及按钮文本是否匹配 `ALLOW_BUTTON_TEXT_RE`。
-- **`markdown` 为空或仅返回 `preview_text`**：检查 `responseActionBar` 与 `copyButton` 探针是否命中；若页面未渲染复制按钮或剪贴板拦截超时，系统会安全回退使用 `preview_text`。
-- **端口冲突或僵尸进程**：确认 `18960`（WS）与 `18961`（HTTP）监听状态；多客户端场景下由首个 Leader Daemon 持有与扩展的 WS 连接，其余进程自动以 Proxy 模式连入。
+1. **默认仅监听本地回环 `127.0.0.1`**：WS Bridge（`18960`）与 HTTP/SSE 服务（`18961`）默认只绑定 `127.0.0.1`，不向局域网或公网开放；除非用户显式覆盖 `--host` / `CASTOR_WS_HOST`。
+2. **不读取、不落盘 Google 凭据**：Castor 直接复用本地浏览器中已登录的 `https://gemini.google.com/` 会话状态，不采集、不保存也不转发 Google 账号密码、Cookie 或登录 Token。
+3. **`chrome.debugger` 仅作可信点击兜底**：仅当 `policy.json` 判定为 `allow` 且常规 DOM 合成指针事件未消除审批弹窗时，`packages/extension/src/background/debuggerClick.ts`（`performTrustedClick`）才会短暂 attach Debugger 派发一次左键点击，并在 `finally` 中立即 `detach`。
+4. **剪贴板拦截仅用于无损 Markdown 提取**：扩展仅在主动触发回复复制按钮提取结果时短暂拦截剪贴板写入，以回收无损 Markdown（失败时安全回退 `preview_text`），不会在后台监听或收集用户的其他剪贴板内容。
+5. **人机协同底线（`policy.json`）**：默认配置仅自动放行只读类工具，写入、执行与删除类操作均默认挂起交由人工在浏览器页面确认。
 
 ---
 

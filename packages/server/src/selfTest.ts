@@ -16,10 +16,14 @@ import {
 import { ChatHistoryStore } from "./chatHistoryStore.js";
 import { loadConfig } from "./config.js";
 import { CastorDaemon } from "./daemon.js";
-import { createCastorMcpServer, formatTurnPayload } from "./mcpServer.js";
+import {
+  createCastorMcpServer,
+  formatTurnPayload,
+  startHttpMcpServer,
+} from "./mcpServer.js";
 import { KeyedMutex, NEW_CHAT_MUTEX_KEY } from "./mutex.js";
 import { PolicyEngine } from "./policyEngine.js";
-import { WsProxyBridge } from "./rpcBridge.js";
+import { LocalDaemonBridge, WsProxyBridge } from "./rpcBridge.js";
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -237,7 +241,9 @@ async function connectMockExtension(
   let nextNewTabId = 42;
 
   const sendWire = (msg: WireMessage) => {
-    ws.send(JSON.stringify(msg));
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(msg));
+    }
   };
 
   const pendingDaemonRpcs = new Map<
@@ -957,6 +963,23 @@ async function testLeaderProxyAndMcpFlow(): Promise<void> {
         "Network commit ACK failed after retries",
       );
 
+      // Call castor_chat asynchronously with wait_for_completion: false
+      const asyncCall = await mcpClient.callTool({
+        name: "castor_chat",
+        arguments: {
+          prompt: "HUMAN_APPROVAL async callback test",
+          chat_id: "async-callback-chat-3",
+          wait_for_completion: false,
+        },
+      });
+      assert.notEqual(asyncCall.isError, true);
+      const parsedAsync = JSON.parse(extractToolText(asyncCall)) as {
+        status: string;
+        chat_id: string;
+      };
+      assert.equal(parsedAsync.status, "dispatched");
+      assert.equal(parsedAsync.chat_id, "async-callback-chat-3");
+
       // Call castor_find_chats
       const findCall = await mcpClient.callTool({
         name: "castor_find_chats",
@@ -1293,6 +1316,724 @@ async function testSessionObservationAndReconciliation(): Promise<void> {
   }
 }
 
+async function testModulesACEphemeralCacheFindAndEvents(): Promise<void> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "castor-mod-ac-test-"));
+  const historyPath = path.join(tmpDir, "chats.json");
+  const config = loadConfig({ overrides: { wsPort: 0, historyPath } });
+  const policyEngine = new PolicyEngine(config.policyPath);
+  const daemon = new CastorDaemon(config, policyEngine);
+
+  await daemon.start();
+  const port = daemon.getPort();
+  const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+
+  const sendPromptCalls: Array<Record<string, unknown>> = [];
+  const extractCalls: Array<Record<string, unknown>> = [];
+  const releaseTabCalls: Array<Record<string, unknown>> = [];
+  const inspectCalls: Array<Record<string, unknown>> = [];
+  const findChatsCalls: Array<Record<string, unknown>> = [];
+
+  let tabOpenMap = new Map<string, boolean>([
+    ["ephem-chat-1", true],
+    ["ephem-fallback-2", true],
+    ["cached-closed-3", true],
+  ]);
+  let failExtractForChat: string | null = "ephem-fallback-2";
+  let liveMarkdownVersion = 1;
+
+  const sendWire = (msg: WireMessage) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(msg));
+    }
+  };
+
+  await new Promise<void>((resolve, reject) => {
+    ws.once("error", reject);
+    ws.once("open", () => {
+      sendWire({
+        type: "hello",
+        role: "extension",
+        clientId: "mock-ext-mod-ac",
+        version: "0.1.0",
+      });
+    });
+
+    ws.on("message", (data) => {
+      const msg = WireMessageSchema.parse(JSON.parse(data.toString("utf8")));
+      if (msg.type === "hello_ack") {
+        resolve();
+        return;
+      }
+      if (msg.type === "ping") {
+        sendWire({ type: "pong", timestamp: Date.now() });
+        return;
+      }
+      if (msg.type !== "rpc_request") {
+        return;
+      }
+
+      if (msg.method === "ext.sendPrompt") {
+        const p = msg.params as Record<string, unknown>;
+        sendPromptCalls.push(p);
+        const chatId =
+          typeof p.chatId === "string"
+            ? p.chatId
+            : p.prompt === "EPHEMERAL_FALLBACK"
+              ? "ephem-fallback-2"
+              : "ephem-chat-1";
+        const tabId = chatId === "ephem-fallback-2" ? 202 : 201;
+        tabOpenMap.set(chatId, true);
+        sendWire({
+          type: "rpc_response",
+          id: msg.id,
+          ok: true,
+          result: {
+            chatId,
+            tabId,
+            url: `https://gemini.google.com/app/${chatId}`,
+            accepted: true,
+          },
+        });
+        setTimeout(() => {
+          sendWire({
+            type: "event",
+            event: "turn_state_changed",
+            payload: {
+              snapshot: {
+                chatId,
+                tabId,
+                url: `https://gemini.google.com/app/${chatId}`,
+                title: `Title ${chatId}`,
+                state: TurnState.IDLE,
+                previewText: `Preview ${chatId}`,
+                autoApprovedTools: [],
+                updatedAt: Date.now(),
+              },
+            },
+          });
+        }, 15);
+        return;
+      }
+
+      if (msg.method === "ext.extractMarkdown") {
+        const p = msg.params as Record<string, unknown>;
+        extractCalls.push(p);
+        const chatId = String(p.chatId ?? "");
+        if (failExtractForChat && chatId === failExtractForChat) {
+          sendWire({
+            type: "rpc_response",
+            id: msg.id,
+            ok: false,
+            error: {
+              code: "EXTRACT_FAILED",
+              message: "Clipboard extract failed",
+            },
+          });
+          return;
+        }
+        if (p.releaseIfEphemeral === true) {
+          tabOpenMap.set(chatId, false);
+        }
+        sendWire({
+          type: "rpc_response",
+          id: msg.id,
+          ok: true,
+          result: {
+            chatId,
+            tabId: Number(p.tabId ?? 201),
+            markdown: `# Extracted ${chatId} v${liveMarkdownVersion}`,
+            method: "clipboard",
+          },
+        });
+        return;
+      }
+
+      if (msg.method === "ext.releaseTab") {
+        const p = msg.params as Record<string, unknown>;
+        releaseTabCalls.push(p);
+        if (typeof p.chatId === "string") {
+          tabOpenMap.set(p.chatId, false);
+        }
+        sendWire({
+          type: "rpc_response",
+          id: msg.id,
+          ok: true,
+          result: { closed: true, reason: "ephemeral_released" },
+        });
+        return;
+      }
+
+      if (msg.method === "ext.inspectTurn") {
+        const p = msg.params as Record<string, unknown>;
+        inspectCalls.push(p);
+        const chatId = String(p.chatId ?? "");
+        const isOpen = tabOpenMap.get(chatId) ?? false;
+        if (!isOpen && p.forceRefresh !== true) {
+          sendWire({
+            type: "rpc_response",
+            id: msg.id,
+            ok: false,
+            error: {
+              code: "TAB_NOT_FOUND",
+              message: `No open Gemini tab found for chat ${chatId}`,
+            },
+          });
+          return;
+        }
+        if (p.forceRefresh === true) {
+          tabOpenMap.set(chatId, true);
+        }
+        sendWire({
+          type: "rpc_response",
+          id: msg.id,
+          ok: true,
+          result: {
+            chatId,
+            tabId: 303,
+            url: `https://gemini.google.com/app/${chatId}`,
+            title: `Refreshed ${chatId}`,
+            state: TurnState.IDLE,
+            previewText: `Refreshed preview v${liveMarkdownVersion}`,
+            markdown: `# Refreshed ${chatId} v${liveMarkdownVersion}`,
+            autoApprovedTools: [],
+            updatedAt: Date.now(),
+          },
+        });
+        return;
+      }
+
+      if (msg.method === "ext.findChats") {
+        const p = msg.params as Record<string, unknown>;
+        findChatsCalls.push(p);
+        sendWire({
+          type: "rpc_response",
+          id: msg.id,
+          ok: true,
+          result: {
+            chats: [
+              {
+                chatId: "active-tab-chat",
+                title: "Active Tab Chat",
+                url: "https://gemini.google.com/app/active-tab-chat",
+                tabId: 404,
+                isOpenTab: true,
+              },
+              {
+                chatId: "ephem-chat-1",
+                title: "Ephemeral Closed Cached",
+                url: "https://gemini.google.com/app/ephem-chat-1",
+                isOpenTab: false,
+              },
+              {
+                chatId: "cloud-only-chat",
+                title: "Cloud Only Chat",
+                url: "https://gemini.google.com/app/cloud-only-chat",
+                isOpenTab: false,
+              },
+            ],
+            source: "mixed",
+          },
+        });
+        return;
+      }
+    });
+  });
+
+  const bridge = new LocalDaemonBridge(daemon, { stopDaemonOnClose: false });
+  const mcpServer = createCastorMcpServer(bridge, "0.1.0");
+  const mcpClient = new Client({ name: "mod-ac-client", version: "0.1.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([
+    mcpServer.connect(serverTransport),
+    mcpClient.connect(clientTransport),
+  ]);
+
+  try {
+    // 1. Module A: ephemeral: true forwards ephemeral + releaseIfEphemeral, preserves cached markdown
+    const ephemRes = await daemon.handleCastorChat({
+      prompt: "EPHEMERAL_OK",
+      chatId: "ephem-chat-1",
+      ephemeral: true,
+      timeoutMs: 5000,
+    });
+    assert.equal(ephemRes.state, TurnState.IDLE);
+    assert.equal(ephemRes.markdown, "# Extracted ephem-chat-1 v1");
+    assert.equal(sendPromptCalls.at(-1)?.ephemeral, true);
+    assert.equal(extractCalls.at(-1)?.releaseIfEphemeral, true);
+
+    // 2. Module A: ephemeral: true fallback to ext.releaseTab if extractMarkdown fails
+    const ephemFallbackRes = await daemon.handleCastorChat({
+      prompt: "EPHEMERAL_FALLBACK",
+      chatId: "ephem-fallback-2",
+      ephemeral: true,
+      timeoutMs: 5000,
+    });
+    assert.equal(ephemFallbackRes.state, TurnState.IDLE);
+    assert.equal(releaseTabCalls.length, 1);
+    assert.equal(releaseTabCalls[0]?.chatId, "ephem-fallback-2");
+    assert.equal(releaseTabCalls[0]?.onlyIfEphemeral, true);
+
+    // 3. Module C: Closed tab with cached IDLE markdown returns fromCache: true without error
+    // First seed a closed tab that still had a tabId in turns before tab was closed in browser
+    sendWire({
+      type: "event",
+      event: "turn_state_changed",
+      payload: {
+        snapshot: {
+          chatId: "cached-closed-3",
+          tabId: 555,
+          url: "https://gemini.google.com/app/cached-closed-3",
+          title: "Closed Cached 3",
+          state: TurnState.IDLE,
+          previewText: "Preview cached-closed-3",
+          markdown: "# Cached Closed 3",
+          autoApprovedTools: [],
+          updatedAt: Date.now(),
+        },
+      },
+    });
+    await delay(20);
+    tabOpenMap.set("cached-closed-3", false);
+
+    // First inspect hits ext.inspectTurn -> gets "No open Gemini tab found" -> falls back to cache + clears tabId
+    const inspectCountBeforeFallback = inspectCalls.length;
+    const closedInspect1 = await daemon.handleCastorInspect({
+      chatId: "cached-closed-3",
+    });
+    assert.equal(inspectCalls.length, inspectCountBeforeFallback + 1);
+    assert.equal(closedInspect1.fromCache, true);
+    assert.equal(closedInspect1.markdown, "# Cached Closed 3");
+
+    // Second inspect returns from cache immediately without even calling ext.inspectTurn
+    const closedInspect2 = await daemon.handleCastorInspect({
+      chatId: "cached-closed-3",
+    });
+    assert.equal(inspectCalls.length, inspectCountBeforeFallback + 1);
+    assert.equal(closedInspect2.fromCache, true);
+    assert.equal(closedInspect2.markdown, "# Cached Closed 3");
+
+    // Also verify via MCP tool castor_inspect (from_cache: true)
+    const mcpInspectCached = await mcpClient.callTool({
+      name: "castor_inspect",
+      arguments: { chat_id: "cached-closed-3" },
+    });
+    const parsedMcpCached = JSON.parse(extractToolText(mcpInspectCached)) as {
+      status: string;
+      from_cache?: boolean;
+      markdown?: string;
+    };
+    assert.equal(parsedMcpCached.status, "completed");
+    assert.equal(parsedMcpCached.from_cache, true);
+    assert.equal(parsedMcpCached.markdown, "# Cached Closed 3");
+
+    // 4. Module C: forceRefresh: true bypasses local cache and sends forceRefresh: true to extension
+    liveMarkdownVersion = 2;
+    const mcpInspectForce = await mcpClient.callTool({
+      name: "castor_inspect",
+      arguments: { chat_id: "cached-closed-3", force_refresh: true },
+    });
+    const parsedMcpForce = JSON.parse(extractToolText(mcpInspectForce)) as {
+      status: string;
+      from_cache?: boolean;
+      markdown?: string;
+    };
+    assert.equal(parsedMcpForce.status, "completed");
+    assert.equal(parsedMcpForce.from_cache, false);
+    assert.equal(parsedMcpForce.markdown, "# Refreshed cached-closed-3 v2");
+    assert.equal(inspectCalls.at(-1)?.forceRefresh, true);
+
+    // 5. Module C: cache_invalidated invalidates stale markdown
+    tabOpenMap.set("ephem-chat-1", true);
+    liveMarkdownVersion = 3;
+    sendWire({
+      type: "event",
+      event: "cache_invalidated",
+      payload: {
+        chatId: "ephem-chat-1",
+        reason: "sidebar_promoted",
+      },
+    });
+    await delay(20);
+
+    const inspectCountBeforeInvalidated = inspectCalls.length;
+    const afterInvalidated = await daemon.handleCastorInspect({
+      chatId: "ephem-chat-1",
+    });
+    assert.equal(inspectCalls.length, inspectCountBeforeInvalidated + 1);
+    assert.equal(afterInvalidated.fromCache, false);
+    assert.equal(afterInvalidated.markdown, "# Refreshed ephem-chat-1 v3");
+
+    // 6. Module C: session_observed ("sidebar_discovered") without tabId upserts chatHistory without clobbering active tab state
+    sendWire({
+      type: "event",
+      event: "turn_state_changed",
+      payload: {
+        snapshot: {
+          chatId: "active-tab-chat",
+          tabId: 404,
+          url: "https://gemini.google.com/app/active-tab-chat",
+          title: "Active Tab Chat",
+          state: TurnState.STREAMING,
+          previewText: "Streaming...",
+          autoApprovedTools: [],
+          updatedAt: Date.now(),
+        },
+      },
+    });
+    await delay(20);
+
+    sendWire({
+      type: "event",
+      event: "session_observed",
+      payload: {
+        chatId: "active-tab-chat",
+        url: "https://gemini.google.com/app/active-tab-chat",
+        title: "Active Tab Chat Sidebar Title",
+        state: TurnState.IDLE,
+        reason: "sidebar_discovered",
+      },
+    });
+    sendWire({
+      type: "event",
+      event: "session_observed",
+      payload: {
+        chatId: "sidebar-only-9",
+        url: "https://gemini.google.com/app/sidebar-only-9",
+        title: "Mobile Discovered Chat",
+        reason: "sidebar_discovered",
+      },
+    });
+    await delay(20);
+
+    const statusNow = await daemon.handleCastorStatus();
+    const activeTurn = statusNow.activeTurns.find(
+      (t) => t.chatId === "active-tab-chat",
+    );
+    assert.equal(activeTurn?.state, TurnState.STREAMING);
+    assert.equal(activeTurn?.tabId, 404);
+    assert.ok(
+      statusNow.recentChats?.some((c) => c.chatId === "sidebar-only-9"),
+      "Expected sidebar_discovered chat in recentChats",
+    );
+
+    // 7. Module C: castor_find_chats forwards sync_cloud & account_index and populates status hints
+    // Put ephem-chat-1 back into closed cached state first
+    tabOpenMap.set("ephem-chat-1", false);
+    const findRes = await mcpClient.callTool({
+      name: "castor_find_chats",
+      arguments: {
+        account_index: 2,
+        sync_cloud: false,
+        limit: 10,
+      },
+    });
+    assert.equal(findChatsCalls.at(-1)?.accountIndex, 2);
+    assert.equal(findChatsCalls.at(-1)?.syncCloud, false);
+
+    const parsedFind = JSON.parse(extractToolText(findRes)) as {
+      chats: Array<{ chatId: string; status?: string }>;
+    };
+    const byId = new Map(parsedFind.chats.map((c) => [c.chatId, c.status]));
+    assert.equal(byId.get("active-tab-chat"), TurnState.STREAMING);
+    assert.equal(byId.get("ephem-chat-1"), "closed_cached");
+    assert.equal(byId.get("cloud-only-chat"), "cloud_only");
+  } finally {
+    await mcpClient.close();
+    await mcpServer.close();
+    ws.close();
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function testModuleDAsyncDispatchAndHttp404(): Promise<void> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "castor-mod-d-test-"));
+  const historyPath = path.join(tmpDir, "chats.json");
+  const config = loadConfig({ overrides: { wsPort: 0, historyPath } });
+  const policyEngine = new PolicyEngine(config.policyPath);
+  const daemon = new CastorDaemon(config, policyEngine);
+
+  await daemon.start();
+  const port = daemon.getPort();
+  const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+
+  const sendPromptCalls: Array<Record<string, unknown>> = [];
+
+  const sendWire = (msg: WireMessage) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(msg));
+    }
+  };
+
+  await new Promise<void>((resolve, reject) => {
+    ws.once("error", reject);
+    ws.once("open", () => {
+      sendWire({
+        type: "hello",
+        role: "extension",
+        clientId: "mock-ext-mod-d",
+        version: "0.1.0",
+      });
+    });
+
+    ws.on("message", (data) => {
+      const msg = WireMessageSchema.parse(JSON.parse(data.toString("utf8")));
+      if (msg.type === "hello_ack") {
+        resolve();
+        return;
+      }
+      if (msg.type === "ping") {
+        sendWire({ type: "pong", timestamp: Date.now() });
+        return;
+      }
+      if (msg.type !== "rpc_request") {
+        return;
+      }
+
+      if (msg.method === "ext.sendPrompt") {
+        const p = msg.params as Record<string, unknown>;
+        sendPromptCalls.push(p);
+
+        if (p.chatId === "cold-slow-chat") {
+          // Simulate 600ms cold-start delay before extension acks
+          setTimeout(() => {
+            sendWire({
+              type: "rpc_response",
+              id: msg.id,
+              ok: true,
+              result: {
+                chatId: "cold-slow-chat",
+                tabId: 701,
+                url: "https://gemini.google.com/app/cold-slow-chat",
+                accepted: true,
+              },
+            });
+          }, 600);
+          return;
+        }
+
+        if (p.chatId === "cold-fail-chat") {
+          setTimeout(() => {
+            sendWire({
+              type: "rpc_response",
+              id: msg.id,
+              ok: false,
+              error: {
+                code: "COLD_START_FAILED",
+                message: "Cold start timed out opening tab",
+              },
+            });
+          }, 30);
+          return;
+        }
+
+        // New chat (no chatId): respond with an old chatId that had stale IDLE state
+        sendWire({
+          type: "rpc_response",
+          id: msg.id,
+          ok: true,
+          result: {
+            chatId: "stale-new-chat",
+            tabId: 702,
+            url: "https://gemini.google.com/app/stale-new-chat",
+            accepted: true,
+          },
+        });
+        return;
+      }
+
+      if (msg.method === "ext.inspectTurn") {
+        const p = msg.params as Record<string, unknown>;
+        sendWire({
+          type: "rpc_response",
+          id: msg.id,
+          ok: false,
+          error: {
+            code: "TAB_NOT_FOUND",
+            message: `No open Gemini tab found for ${String(p.chatId)}`,
+          },
+        });
+        return;
+      }
+    });
+  });
+
+  const bridge = new LocalDaemonBridge(daemon, { stopDaemonOnClose: false });
+  const mcpServer = createCastorMcpServer(bridge, "0.1.0");
+  const mcpClient = new Client({ name: "mod-d-client", version: "0.1.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([
+    mcpServer.connect(serverTransport),
+    mcpClient.connect(clientTransport),
+  ]);
+
+  const httpServer = await startHttpMcpServer(bridge, {
+    host: "127.0.0.1",
+    port: 0,
+    version: "0.1.0",
+  });
+
+  try {
+    // Seed stale IDLE turn for cold-slow-chat & stale-new-chat
+    sendWire({
+      type: "event",
+      event: "turn_state_changed",
+      payload: {
+        snapshot: {
+          chatId: "cold-slow-chat",
+          url: "https://gemini.google.com/app/cold-slow-chat",
+          title: "Old Completed Chat",
+          state: TurnState.IDLE,
+          previewText: "Old reply",
+          markdown: "# Old reply",
+          autoApprovedTools: [],
+          updatedAt: Date.now() - 5000,
+        },
+      },
+    });
+    sendWire({
+      type: "event",
+      event: "turn_state_changed",
+      payload: {
+        snapshot: {
+          chatId: "stale-new-chat",
+          tabId: 702,
+          url: "https://gemini.google.com/app/stale-new-chat",
+          state: TurnState.IDLE,
+          previewText: "Stale idle",
+          autoApprovedTools: [],
+          updatedAt: Date.now() - 5000,
+        },
+      },
+    });
+    await delay(20);
+
+    // 1. Cold-start wait_for_completion: false on existing completed chatId returns < 200ms with DISPATCHING ("dispatched")
+    const startedAt = Date.now();
+    const fastCall = await mcpClient.callTool({
+      name: "castor_chat",
+      arguments: {
+        prompt: "Continue asynchronously",
+        chat_id: "cold-slow-chat",
+        wait_for_completion: false,
+      },
+    });
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(
+      elapsedMs < 200,
+      `Expected async dispatch < 200ms, got ${elapsedMs}ms`,
+    );
+    const parsedFast = JSON.parse(extractToolText(fastCall)) as {
+      status: string;
+      chat_id: string;
+      markdown?: string;
+    };
+    assert.equal(parsedFast.status, "dispatched");
+    assert.equal(parsedFast.chat_id, "cold-slow-chat");
+    assert.equal(parsedFast.markdown, undefined);
+
+    // Wait briefly for background sendPrompt to arrive at mock extension
+    await delay(30);
+    const slowCall = sendPromptCalls.find(
+      (c) => c.chatId === "cold-slow-chat",
+    );
+    assert.ok(slowCall, "Expected background ext.sendPrompt call");
+    assert.equal(slowCall.asyncDispatch, true);
+
+    // 2. Background dispatch failure transitions turns[chatId] to TurnState.ERROR, visible via castor_inspect
+    const failDispatchRes = await mcpClient.callTool({
+      name: "castor_chat",
+      arguments: {
+        prompt: "Will fail cold start",
+        chat_id: "cold-fail-chat",
+        wait_for_completion: false,
+      },
+    });
+    const parsedFailInit = JSON.parse(extractToolText(failDispatchRes)) as {
+      status: string;
+    };
+    assert.equal(parsedFailInit.status, "dispatched");
+
+    await delay(80);
+    const inspectFailed = await mcpClient.callTool({
+      name: "castor_inspect",
+      arguments: { chat_id: "cold-fail-chat" },
+    });
+    assert.equal(inspectFailed.isError, true);
+    const parsedInspectFailed = JSON.parse(extractToolText(inspectFailed)) as {
+      status: string;
+      error?: string;
+    };
+    assert.equal(parsedInspectFailed.status, "error");
+    assert.ok(
+      parsedInspectFailed.error?.includes("Cold start timed out opening tab"),
+    );
+
+    // 3. New chat (no chatId) with waitForCompletion: false never returns stale IDLE
+    const newChatAsync = await mcpClient.callTool({
+      name: "castor_chat",
+      arguments: {
+        prompt: "New chat async",
+        wait_for_completion: false,
+      },
+    });
+    const parsedNewChatAsync = JSON.parse(extractToolText(newChatAsync)) as {
+      status: string;
+      chat_id: string;
+    };
+    assert.equal(parsedNewChatAsync.status, "dispatched");
+    assert.equal(parsedNewChatAsync.chat_id, "stale-new-chat");
+
+    // 4. HTTP /mcp endpoint returns 404 when unknown mcp-session-id is provided (POST, GET, DELETE)
+    assert.ok(httpServer.port > 0);
+    const mcpUrl = `http://127.0.0.1:${httpServer.port}/mcp`;
+
+    const postUnknownRes = await fetch(mcpUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "mcp-session-id": "unknown-session-id-123",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    assert.equal(postUnknownRes.status, 404);
+    const postUnknownBody = (await postUnknownRes.json()) as {
+      error?: { code?: number };
+    };
+    assert.equal(postUnknownBody.error?.code, -32001);
+
+    const getUnknownRes = await fetch(mcpUrl, {
+      method: "GET",
+      headers: { "mcp-session-id": "unknown-session-id-123" },
+    });
+    assert.equal(getUnknownRes.status, 404);
+
+    const deleteUnknownRes = await fetch(mcpUrl, {
+      method: "DELETE",
+      headers: { "mcp-session-id": "unknown-session-id-123" },
+    });
+    assert.equal(deleteUnknownRes.status, 404);
+
+    // Missing mcp-session-id on non-initialize POST still returns 400
+    const postMissingRes = await fetch(mcpUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+    });
+    assert.equal(postMissingRes.status, 400);
+
+    // Wait for cold-slow-chat's 600ms mock callback to settle cleanly before closing
+    await delay(650);
+  } finally {
+    await httpServer.close();
+    await mcpClient.close();
+    await mcpServer.close();
+    ws.close();
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
   await testPolicyEngine();
   console.error("[selfTest] PASS policyEngine");
@@ -1311,6 +2052,12 @@ async function main(): Promise<void> {
 
   await testLeaderProxyAndMcpFlow();
   console.error("[selfTest] PASS leaderProxyAndMcpFlow");
+
+  await testModulesACEphemeralCacheFindAndEvents();
+  console.error("[selfTest] PASS modulesACEphemeralCacheFindAndEvents");
+
+  await testModuleDAsyncDispatchAndHttp404();
+  console.error("[selfTest] PASS moduleDAsyncDispatchAndHttp404");
 
   console.error("[selfTest] ALL TESTS PASSED");
 }

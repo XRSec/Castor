@@ -5,6 +5,9 @@
   "scripts": {
     "typecheck": "pnpm -r typecheck",
     "build": "pnpm -r build",
+    "start": "node packages/server/dist/index.js",
+    "start:http": "node packages/server/dist/index.js --http",
+    "dev:http": "pnpm --filter @castor/server exec tsx watch src/index.ts --http",
     "castor:cli": "pnpm --filter @castor/server exec tsx src/cli.ts",
     "test": "pnpm --filter @castor/server test"
   },
