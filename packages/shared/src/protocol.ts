@@ -26,6 +26,7 @@ export const IDLE_TAB_TTL_MS = 300_000;
 export const CROSS_DEVICE_POLL_INTERVAL_MS = 90_000;
 export const CROSS_DEVICE_FOCUS_COOLDOWN_MS = 15_000;
 export const AUTO_RESPAWN_DELAY_MS = 300;
+export const EXTENSION_RELOAD_DELAY_MS = 100;
 
 export const ClientRoleSchema = z.enum(["extension", "proxy", "cli"]);
 export type ClientRole = z.infer<typeof ClientRoleSchema>;
@@ -65,12 +66,14 @@ export const RpcMethodSchema = z.enum([
   "castor.find_chats",
   "castor.status",
   "castor.debug_dump_dom",
+  "castor.reload_extension",
   "ext.sendPrompt",
   "ext.inspectTurn",
   "ext.extractMarkdown",
   "ext.findChats",
   "ext.debugDumpDom",
   "ext.releaseTab",
+  "ext.reloadExtension",
   "daemon.evaluateApproval",
   "daemon.reportAutoApproval",
 ]);
@@ -328,6 +331,26 @@ export type CastorDebugDumpDomParams = z.infer<
 export const CastorDebugDumpDomResultSchema = DebugDumpDomResultSchema;
 export type CastorDebugDumpDomResult = DebugDumpDomResult;
 
+// castor.reload_extension
+export const CastorReloadExtensionParamsSchema = z
+  .object({
+    delayMs: z.number().int().min(0).max(5000).optional(),
+  })
+  .optional();
+export type CastorReloadExtensionParams = z.infer<
+  typeof CastorReloadExtensionParamsSchema
+>;
+
+export const CastorReloadExtensionResultSchema = z.object({
+  reloading: z.boolean(),
+  delayMs: z.number().int().nonnegative(),
+  extensionClientId: z.string().optional(),
+  extensionVersion: z.string().optional(),
+});
+export type CastorReloadExtensionResult = z.infer<
+  typeof CastorReloadExtensionResultSchema
+>;
+
 // ext.sendPrompt
 export const ExtSendPromptParamsSchema = z.object({
   prompt: z.string().min(1),
@@ -408,6 +431,24 @@ export const ExtReleaseTabResultSchema = z.object({
   reason: z.string().optional(),
 });
 export type ExtReleaseTabResult = z.infer<typeof ExtReleaseTabResultSchema>;
+
+// ext.reloadExtension
+export const ExtReloadExtensionParamsSchema = z
+  .object({
+    delayMs: z.number().int().min(0).max(5000).optional(),
+  })
+  .optional();
+export type ExtReloadExtensionParams = z.infer<
+  typeof ExtReloadExtensionParamsSchema
+>;
+
+export const ExtReloadExtensionResultSchema = z.object({
+  reloading: z.boolean(),
+  delayMs: z.number().int().nonnegative(),
+});
+export type ExtReloadExtensionResult = z.infer<
+  typeof ExtReloadExtensionResultSchema
+>;
 
 // daemon.evaluateApproval
 export const DaemonEvaluateApprovalParamsSchema = z.object({

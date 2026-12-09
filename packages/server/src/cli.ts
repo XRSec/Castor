@@ -19,6 +19,7 @@ Commands:
   find [query] [--limit <n>]                   Find Gemini chats
   history [--limit <n>]                        Show recent chat history (daemon or local cache)
   dump-dom [--chat <id>] [--url <url>]         Dump Gemini DOM selector probes
+  reload-ext [--delay <ms>]                    Reload Chrome extension remotely via MV3 runtime (screen-lock safe)
   eval-policy <serverName> <toolName> [rawText]
                                                Evaluate policy.json locally
 
@@ -272,6 +273,18 @@ async function run(): Promise<void> {
           ...(chatId !== undefined ? { chatId } : {}),
           ...(url !== undefined ? { url } : {}),
         });
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+        break;
+      }
+
+      case "reload-ext": {
+        const delayMs = getIntFlag(parsed.flags, "delay");
+        if (delayMs !== undefined && (delayMs < 0 || delayMs > 5000)) {
+          throw new Error("--delay must be an integer between 0 and 5000");
+        }
+        const res = await client.reloadExtension(
+          delayMs !== undefined ? { delayMs } : {},
+        );
         process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
         break;
       }

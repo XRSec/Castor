@@ -171,6 +171,14 @@ node /path/to/Castor/packages/server/dist/index.js --http --http-port 18961
 CASTOR_HTTP_PORT=18961 node /path/to/Castor/packages/server/dist/index.js
 ```
 
+Windows PowerShell 下可通过 `$env:` 设置环境变量后启动：
+
+```powershell
+$env:CASTOR_HTTP_PORT = "18961"
+$env:CASTOR_POLICY_PATH = "C:\path\to\Castor\policy.json"
+node C:\path\to\Castor\packages\server\dist\index.js
+```
+
 启动后暴露以下 HTTP 端点：
 - **Streamable HTTP（推荐）**：`http://127.0.0.1:18961/mcp`（支持 `POST` / `GET` / `DELETE` 与 `mcp-session-id` 会话管理）
   - **404 会话自动恢复（Session Re-handshake）**：若 Daemon 重启或会话过期导致请求携带了已失效的 `mcp-session-id`，`/mcp` 会返回 HTTP `404`，客户端收到 `404` 后可自动清理旧 session ID 并重新发起 `initialize` 握手恢复会话，无需人工重启客户端。
@@ -213,6 +221,16 @@ curl -s http://127.0.0.1:18961/health
 | `--http-port <port>` | `CASTOR_HTTP_PORT` | `18961` | 指定 HTTP 监听端口；设置后自动开启 `--http` |
 
 > 其他内置默认值：`DEFAULT_WAIT_TIMEOUT_SEC = 90`（`castor_chat` 单次等待超时秒数）。
+
+### 3.1 远程重载 Chrome 扩展（`castor:cli reload-ext`）
+
+重新构建扩展（`pnpm build`）后，如不方便手动点击 `chrome://extensions/` 的刷新按钮（例如远程 SSH 调试或电脑锁屏状态），可通过诊断 CLI 向运行中的 Daemon 派发 `ext.reloadExtension` 远程重载 MV3 扩展：
+
+```bash
+pnpm castor:cli reload-ext
+# 可选指定延迟毫秒数（默认 100ms，范围 0-5000，确保 RPC ACK 先于 Service Worker 退出返回）
+pnpm castor:cli reload-ext --delay 200
+```
 
 ---
 
@@ -390,13 +408,25 @@ curl -s http://127.0.0.1:18961/health
 将其链接或复制到你的 Agent Skills 目录即可启用：
 
 ```bash
-# Claude Code 全局 Skills 目录
+# macOS / Linux：Claude Code 全局 Skills 目录
 mkdir -p ~/.claude/skills
 ln -s /path/to/Castor/skills/castor-gemini-mcp ~/.claude/skills/castor-gemini-mcp
 
-# Codex CLI 全局 Skills 目录
+# macOS / Linux：Codex CLI 全局 Skills 目录
 mkdir -p ~/.codex/skills
 ln -s /path/to/Castor/skills/castor-gemini-mcp ~/.codex/skills/castor-gemini-mcp
+```
+
+Windows PowerShell 可直接复制 Skill 目录（无需管理员权限创建符号链接）：
+
+```powershell
+# Windows PowerShell：Claude Code 全局 Skills 目录
+New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
+Copy-Item -Recurse -Force "C:\path\to\Castor\skills\castor-gemini-mcp" "$HOME\.claude\skills\castor-gemini-mcp"
+
+# Windows PowerShell：Codex CLI 全局 Skills 目录
+New-Item -ItemType Directory -Force "$HOME\.codex\skills" | Out-Null
+Copy-Item -Recurse -Force "C:\path\to\Castor\skills\castor-gemini-mcp" "$HOME\.codex\skills\castor-gemini-mcp"
 ```
 
 启用后，Agent 在调用 Gemini Web 时会自动遵循先查找/续接 `chat_id`、`timeout` 转 `castor_inspect` 轮询、`needs_human_approval` 提示人工放行等最佳实践。

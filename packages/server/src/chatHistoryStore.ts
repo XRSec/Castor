@@ -13,6 +13,74 @@ const ChatHistoryFileSchema = z.object({
   entries: z.array(ChatHistoryEntrySchema),
 });
 
+export const DEFAULT_RENAME_MAX_ATTEMPTS = 5;
+export const DEFAULT_RENAME_BASE_DELAY_MS = 20;
+
+export interface AtomicRenameRetryOptions {
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  renameFn?: (oldPath: string, newPath: string) => void;
+  sleepFn?: (ms: number) => void;
+}
+
+function defaultSleepSync(ms: number): void {
+  if (ms <= 0) {
+    return;
+  }
+  if (
+    typeof SharedArrayBuffer !== "undefined" &&
+    typeof Atomics !== "undefined"
+  ) {
+    try {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+      return;
+    } catch {
+      // Fallback if Atomics.wait is disallowed on the current thread
+    }
+  }
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    // Bounded synchronous fallback when SharedArrayBuffer is unavailable
+  }
+}
+
+function isRetryableRenameError(err: unknown): boolean {
+  if (err === null || typeof err !== "object" || !("code" in err)) {
+    return false;
+  }
+  const code = (err as { code?: unknown }).code;
+  return code === "EPERM" || code === "EBUSY";
+}
+
+export function renameSyncWithRetry(
+  oldPath: string,
+  newPath: string,
+  options?: AtomicRenameRetryOptions,
+): void {
+  const maxAttempts = Math.max(
+    1,
+    Math.floor(options?.maxAttempts ?? DEFAULT_RENAME_MAX_ATTEMPTS),
+  );
+  const baseDelayMs = Math.max(
+    0,
+    options?.baseDelayMs ?? DEFAULT_RENAME_BASE_DELAY_MS,
+  );
+  const renameFn = options?.renameFn ?? fs.renameSync;
+  const sleepFn = options?.sleepFn ?? defaultSleepSync;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      renameFn(oldPath, newPath);
+      return;
+    } catch (err) {
+      if (!isRetryableRenameError(err) || attempt >= maxAttempts) {
+        throw err;
+      }
+      sleepFn(baseDelayMs * 2 ** (attempt - 1));
+    }
+  }
+}
+
 export interface UpsertChatHistoryInput {
   chatId: string;
   title?: string;
@@ -59,11 +127,17 @@ function isGenericOrFallbackTitle(
 export class ChatHistoryStore {
   private readonly filePath: string;
   private readonly maxEntries: number;
+  private readonly renameOptions?: AtomicRenameRetryOptions;
   private entries: ChatHistoryEntry[] = [];
 
-  constructor(filePath: string, maxEntries = MAX_CHAT_HISTORY_ENTRIES) {
+  constructor(
+    filePath: string,
+    maxEntries = MAX_CHAT_HISTORY_ENTRIES,
+    renameOptions?: AtomicRenameRetryOptions,
+  ) {
     this.filePath = path.resolve(filePath);
     this.maxEntries = Math.max(1, maxEntries);
+    this.renameOptions = renameOptions;
     this.load();
   }
 
@@ -116,7 +190,7 @@ export class ChatHistoryStore {
         2,
       );
       fs.writeFileSync(tmpPath, `${payload}\n`, "utf8");
-      fs.renameSync(tmpPath, this.filePath);
+      renameSyncWithRetry(tmpPath, this.filePath, this.renameOptions);
     } catch (err) {
       console.error(
         `[castor:history] Failed to persist history to ${this.filePath}: ${err instanceof Error ? err.message : String(err)}`,

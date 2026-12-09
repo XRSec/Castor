@@ -6,6 +6,7 @@ import {
   CastorDebugDumpDomParamsSchema,
   CastorFindChatsParamsSchema,
   CastorInspectParamsSchema,
+  CastorReloadExtensionParamsSchema,
   ChatIdAssignedPayloadSchema,
   DaemonEvaluateApprovalParamsSchema,
   DaemonReportAutoApprovalParamsSchema,
@@ -24,6 +25,8 @@ import {
   type CastorFindChatsResult,
   type CastorInspectParams,
   type CastorInspectResult,
+  type CastorReloadExtensionParams,
+  type CastorReloadExtensionResult,
   type CastorStatusResult,
   type ChatIdAssignedPayload,
   type ChatSummary,
@@ -35,6 +38,7 @@ import {
   type ExtFindChatsResult,
   type ExtInspectTurnResult,
   type ExtReleaseTabResult,
+  type ExtReloadExtensionResult,
   type ExtSendPromptResult,
   type RpcError,
   type RpcMethod,
@@ -597,6 +601,15 @@ export class CastorDaemon {
         case "castor.debug_dump_dom": {
           const params = CastorDebugDumpDomParamsSchema.parse(req.params ?? {});
           const result = await this.handleCastorDebugDumpDom(params);
+          sendOk(result);
+          return;
+        }
+
+        case "castor.reload_extension": {
+          const params = CastorReloadExtensionParamsSchema.parse(
+            req.params ?? {},
+          );
+          const result = await this.handleCastorReloadExtension(params);
           sendOk(result);
           return;
         }
@@ -1770,5 +1783,24 @@ export class CastorDaemon {
       parsed,
       timeoutMs,
     );
+  }
+
+  async handleCastorReloadExtension(
+    params?: CastorReloadExtensionParams,
+  ): Promise<CastorReloadExtensionResult> {
+    const parsed = CastorReloadExtensionParamsSchema.parse(params) ?? {};
+    const extensionClientId = this.extensionMeta?.clientId;
+    const extensionVersion = this.extensionMeta?.version;
+    const extRes = await this.sendExtensionRpc<ExtReloadExtensionResult>(
+      "ext.reloadExtension",
+      parsed,
+      10000,
+    );
+    return {
+      reloading: extRes.reloading,
+      delayMs: extRes.delayMs,
+      ...(extensionClientId ? { extensionClientId } : {}),
+      ...(extensionVersion ? { extensionVersion } : {}),
+    };
   }
 }

@@ -64,7 +64,7 @@ pnpm build        # 或 npm run build
    `/path/to/Castor/packages/extension/dist`
 3. 打开并登录 `https://gemini.google.com/`（扩展会自动连接本地 `ws://127.0.0.1:18960`）。
 
-> 提示：修改扩展源码或 `packages/extension/src/dom/selectors.ts` 后，需重新运行 `pnpm build`，在 `chrome://extensions/` 点击扩展卡片的 **刷新（Reload）**，并刷新 Gemini 标签页。
+> 提示：修改扩展源码或 `packages/extension/src/dom/selectors.ts` 后，需重新运行 `pnpm build`，在 `chrome://extensions/` 点击扩展卡片的 **刷新（Reload）**（或通过 `pnpm castor:cli reload-ext` 远程重载，锁屏状态下也可用），并刷新 Gemini 标签页。
 
 ### 第 3 步：启动服务并验证连接闭环
 
@@ -102,7 +102,7 @@ pnpm castor:cli chat "Hello Gemini" --timeout 90
 | `pnpm start` | `npm run start` | 以 stdio 模式启动编译后的 MCP 后端（Leader 或 Proxy） | `127.0.0.1:18960` (WS)<br>无 `18961` HTTP 端口 | stdio 客户端按需拉起或本地标准流调试 |
 | `pnpm castor:cli <cmd>` | `npm run castor:cli -- <cmd>` | 运行诊断 CLI（连接 `18960`；`eval-policy` 等支持离线） | 无常驻监听 | 状态检查、发消息、查历史、`dump-dom`、`eval-policy` |
 | `pnpm typecheck` | `npm run typecheck` | 全仓库 TypeScript 静态类型检查 | 无 | 代码修改后的类型校验 |
-| `pnpm test` | `npm run test` | 运行 `@castor/server` 单元测试 | 无 | 验证策略引擎、配置与核心逻辑无回归 |
+| `pnpm test` | `npm run test` | 运行 `@castor/server` 与 `@castor/extension` 单元测试 | 无 | 验证策略引擎、扩展背景/内容脚本与核心逻辑无回归 |
 
 > **`start:http` 与 `dev:http` 的关键区别**：
 > - `pnpm start:http` 直接运行已编译产物，进程稳定常驻，日常推荐长期开启。
@@ -210,6 +210,7 @@ pnpm castor:cli inspect <chatId> --wait 10                # 检查或等待会�
 pnpm castor:cli history --limit 20                        # 查看本地 .castor-chats.json 历史
 pnpm castor:cli eval-policy github search_repositories     # 离线测试 policy.json 规则命中
 pnpm castor:cli dump-dom                                  # 导出页面 DOM 探针状态（校准 selectors.ts）
+pnpm castor:cli reload-ext [--delay <ms>]                 # 远程重载 Chrome MV3 扩展（锁屏时亦可用）
 ```
 
 > 若 Gemini 页面改版导致无法定位输入框、回复正文或审批按钮，可运行 `pnpm castor:cli dump-dom` 检查失效探针，在 `packages/extension/src/dom/selectors.ts` 头部补充新选择器并执行 `pnpm build`、重载扩展即可。

@@ -9,7 +9,7 @@
     "start:http": "node packages/server/dist/index.js --http",
     "dev:http": "pnpm --filter @castor/server exec tsx watch src/index.ts --http",
     "castor:cli": "pnpm --filter @castor/server exec tsx src/cli.ts",
-    "test": "pnpm --filter @castor/server test"
+    "test": "pnpm --filter @castor/server test && pnpm --filter @castor/extension test"
   },
   "devDependencies": {
     "typescript": "^5.7.3"

@@ -10,6 +10,8 @@ import {
   type CastorFindChatsResult,
   type CastorInspectParams,
   type CastorInspectResult,
+  type CastorReloadExtensionParams,
+  type CastorReloadExtensionResult,
   type CastorStatusResult,
   type ClientRole,
   type EventMessage,
@@ -29,6 +31,9 @@ export interface CastorBridge {
   debugDumpDom(
     params: CastorDebugDumpDomParams,
   ): Promise<CastorDebugDumpDomResult>;
+  reloadExtension(
+    params?: CastorReloadExtensionParams,
+  ): Promise<CastorReloadExtensionResult>;
   close(): Promise<void>;
 }
 
@@ -61,6 +66,12 @@ export class LocalDaemonBridge implements CastorBridge {
     params: CastorDebugDumpDomParams,
   ): Promise<CastorDebugDumpDomResult> {
     return this.daemon.handleCastorDebugDumpDom(params);
+  }
+
+  reloadExtension(
+    params?: CastorReloadExtensionParams,
+  ): Promise<CastorReloadExtensionResult> {
+    return this.daemon.handleCastorReloadExtension(params);
   }
 
   async close(): Promise<void> {
@@ -380,6 +391,16 @@ export class WsProxyBridge implements CastorBridge {
       "castor.debug_dump_dom",
       params,
       timeoutMs,
+    );
+  }
+
+  reloadExtension(
+    params?: CastorReloadExtensionParams,
+  ): Promise<CastorReloadExtensionResult> {
+    return this.request<CastorReloadExtensionResult>(
+      "castor.reload_extension",
+      params ?? {},
+      15000,
     );
   }
 

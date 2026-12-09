@@ -35,6 +35,7 @@ import type {
   SendPromptContentResponse,
 } from "../shared/messages.js";
 import { performTrustedClick } from "./debuggerClick.js";
+import { createExtensionReloadHandler } from "./reloadExtension.js";
 import {
   GeminiTabPool,
   MidTurnRespawnController,
@@ -1003,6 +1004,10 @@ function setupTabGcAndSentinel(): void {
   });
 }
 
+const handleReloadExtension = createExtensionReloadHandler({
+  reloadFn: () => chrome.runtime.reload(),
+});
+
 async function handleDaemonRpcRequest(req: RpcRequest): Promise<unknown> {
   const params = (req.params ?? {}) as Record<string, unknown>;
 
@@ -1021,6 +1026,8 @@ async function handleDaemonRpcRequest(req: RpcRequest): Promise<unknown> {
       return handleDebugDumpDom(params as unknown as ExtDebugDumpDomParams);
     case "ext.releaseTab":
       return handleReleaseTab(params as unknown as ExtReleaseTabParams);
+    case "ext.reloadExtension":
+      return handleReloadExtension(req.params);
     default:
       throw new Error(`Unsupported extension RPC method: ${req.method}`);
   }

@@ -7,15 +7,21 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { WebSocket } from "ws";
 import {
+  EXTENSION_RELOAD_DELAY_MS,
   TurnState,
   TurnStateChangedPayloadSchema,
   WireMessageSchema,
   type RpcRequest,
   type WireMessage,
 } from "@castor/shared";
-import { ChatHistoryStore } from "./chatHistoryStore.js";
+import {
+  ChatHistoryStore,
+  DEFAULT_RENAME_BASE_DELAY_MS,
+  DEFAULT_RENAME_MAX_ATTEMPTS,
+  renameSyncWithRetry,
+} from "./chatHistoryStore.js";
 import { loadConfig } from "./config.js";
-import { CastorDaemon } from "./daemon.js";
+import { CastorDaemon, DaemonRpcError } from "./daemon.js";
 import {
   createCastorMcpServer,
   formatTurnPayload,
@@ -230,6 +236,7 @@ type MockExtensionScenario =
 interface MockExtensionHandle {
   close: () => Promise<void>;
   getExtractMarkdownCalls: () => Array<{ chatId?: string; tabId?: number }>;
+  getReloadExtensionCalls: () => Array<{ delayMs?: number }>;
 }
 
 async function connectMockExtension(
@@ -238,6 +245,7 @@ async function connectMockExtension(
 ): Promise<MockExtensionHandle> {
   const ws = new WebSocket(wsUrl);
   const extractMarkdownCalls: Array<{ chatId?: string; tabId?: number }> = [];
+  const reloadExtensionCalls: Array<{ delayMs?: number }> = [];
   let nextNewTabId = 42;
 
   const sendWire = (msg: WireMessage) => {
@@ -672,6 +680,21 @@ async function connectMockExtension(
             return;
           }
 
+          if (msg.method === "ext.reloadExtension") {
+            const p = (msg.params ?? {}) as { delayMs?: number };
+            reloadExtensionCalls.push({ delayMs: p.delayMs });
+            sendWire({
+              type: "rpc_response",
+              id: msg.id,
+              ok: true,
+              result: {
+                reloading: true,
+                delayMs: p.delayMs ?? EXTENSION_RELOAD_DELAY_MS,
+              },
+            });
+            return;
+          }
+
           sendWire({
             type: "rpc_response",
             id: msg.id,
@@ -688,6 +711,7 @@ async function connectMockExtension(
 
   return {
     getExtractMarkdownCalls: () => [...extractMarkdownCalls],
+    getReloadExtensionCalls: () => [...reloadExtensionCalls],
     close: async () => {
       await new Promise<void>((resolve) => {
         if (ws.readyState === WebSocket.CLOSED) {
@@ -2034,6 +2058,239 @@ async function testModuleDAsyncDispatchAndHttp404(): Promise<void> {
   }
 }
 
+async function testChatHistoryRenameRetry(): Promise<void> {
+  assert.equal(DEFAULT_RENAME_MAX_ATTEMPTS, 5);
+  assert.equal(DEFAULT_RENAME_BASE_DELAY_MS, 20);
+
+  const tmpDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "castor-rename-retry-test-"),
+  );
+
+  try {
+    // 1. Transient EPERM then EBUSY -> succeeds on attempt 3 with backoff [20, 40]
+    const transientHistoryPath = path.join(tmpDir, "transient-chats.json");
+    const transientSleeps: number[] = [];
+    let transientAttempts = 0;
+
+    const transientStore = new ChatHistoryStore(transientHistoryPath, 50, {
+      renameFn: (oldPath, newPath) => {
+        transientAttempts += 1;
+        if (transientAttempts === 1) {
+          throw Object.assign(new Error("EPERM: locked"), { code: "EPERM" });
+        }
+        if (transientAttempts === 2) {
+          throw Object.assign(new Error("EBUSY: busy"), { code: "EBUSY" });
+        }
+        fs.renameSync(oldPath, newPath);
+      },
+      sleepFn: (ms) => {
+        transientSleeps.push(ms);
+      },
+    });
+
+    transientStore.upsert({
+      chatId: "retry-chat-1",
+      title: "Retry Persist Success",
+      url: "https://gemini.google.com/app/retry-chat-1",
+      updatedAt: 1000,
+    });
+
+    assert.equal(transientAttempts, 3);
+    assert.deepEqual(transientSleeps, [20, 40]);
+
+    const reloaded = new ChatHistoryStore(transientHistoryPath);
+    assert.equal(reloaded.list().length, 1);
+    assert.equal(reloaded.list()[0]?.chatId, "retry-chat-1");
+    assert.deepEqual(fs.readdirSync(tmpDir), ["transient-chats.json"]);
+
+    // 2. Persistent EPERM stops after maxAttempts and removes .tmp-* file
+    const persistentHistoryPath = path.join(tmpDir, "persistent-chats.json");
+    const persistentSleeps: number[] = [];
+    let persistentAttempts = 0;
+
+    const persistentStore = new ChatHistoryStore(persistentHistoryPath, 50, {
+      maxAttempts: 4,
+      baseDelayMs: 20,
+      renameFn: () => {
+        persistentAttempts += 1;
+        throw Object.assign(new Error("EPERM: always locked"), {
+          code: "EPERM",
+        });
+      },
+      sleepFn: (ms) => {
+        persistentSleeps.push(ms);
+      },
+    });
+
+    persistentStore.upsert({
+      chatId: "retry-chat-fail",
+      title: "Should Fail Persist",
+      url: "https://gemini.google.com/app/retry-chat-fail",
+    });
+
+    assert.equal(persistentAttempts, 4);
+    assert.deepEqual(persistentSleeps, [20, 40, 80]);
+    assert.equal(fs.existsSync(persistentHistoryPath), false);
+    const leftoverTmp = fs
+      .readdirSync(tmpDir)
+      .filter((name) => name.includes(".tmp-"));
+    assert.deepEqual(leftoverTmp, []);
+
+    // Direct renameSyncWithRetry throws persistent EPERM with default backoff [20, 40, 80, 160]
+    const directSleeps: number[] = [];
+    let directAttempts = 0;
+    assert.throws(
+      () =>
+        renameSyncWithRetry("src.tmp", "dst.json", {
+          renameFn: () => {
+            directAttempts += 1;
+            throw Object.assign(new Error("EPERM: locked"), { code: "EPERM" });
+          },
+          sleepFn: (ms) => {
+            directSleeps.push(ms);
+          },
+        }),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === "EPERM",
+    );
+    assert.equal(directAttempts, DEFAULT_RENAME_MAX_ATTEMPTS);
+    assert.deepEqual(directSleeps, [20, 40, 80, 160]);
+
+    // 3. Non-retryable ENOENT fails on attempt 1 with zero sleeps
+    const enoentSleeps: number[] = [];
+    let enoentAttempts = 0;
+    assert.throws(
+      () =>
+        renameSyncWithRetry("missing.tmp", "dst.json", {
+          renameFn: () => {
+            enoentAttempts += 1;
+            throw Object.assign(new Error("ENOENT: missing"), {
+              code: "ENOENT",
+            });
+          },
+          sleepFn: (ms) => {
+            enoentSleeps.push(ms);
+          },
+        }),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === "ENOENT",
+    );
+    assert.equal(enoentAttempts, 1);
+    assert.deepEqual(enoentSleeps, []);
+
+    // Exercise default sleepSync (Atomics.wait) with short 5ms delay
+    let defaultSleepAttempts = 0;
+    renameSyncWithRetry("a.tmp", "b.json", {
+      maxAttempts: 2,
+      baseDelayMs: 5,
+      renameFn: () => {
+        defaultSleepAttempts += 1;
+        if (defaultSleepAttempts === 1) {
+          throw Object.assign(new Error("EBUSY: transient"), { code: "EBUSY" });
+        }
+      },
+    });
+    assert.equal(defaultSleepAttempts, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function testReloadExtension(): Promise<void> {
+  const tmpDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "castor-reload-ext-test-"),
+  );
+  const historyPath = path.join(tmpDir, "chats.json");
+  const config = loadConfig({ overrides: { wsPort: 0, historyPath } });
+  const policyEngine = new PolicyEngine(config.policyPath);
+  const daemon = new CastorDaemon(config, policyEngine);
+
+  await daemon.start();
+  const port = daemon.getPort();
+  const mockExt = await connectMockExtension(`ws://127.0.0.1:${port}`, {
+    scenario: "auto_approve_success",
+  });
+
+  const localBridge = new LocalDaemonBridge(daemon, {
+    stopDaemonOnClose: false,
+  });
+  const wsBridge = new WsProxyBridge({
+    host: "127.0.0.1",
+    port,
+    role: "cli",
+    autoReconnect: false,
+  });
+
+  try {
+    // 1. LocalDaemonBridge default delayMs
+    const localDefault = await localBridge.reloadExtension();
+    assert.deepEqual(localDefault, {
+      reloading: true,
+      delayMs: EXTENSION_RELOAD_DELAY_MS,
+      extensionClientId: "mock-ext-1",
+      extensionVersion: "0.1.0",
+    });
+
+    // 2. LocalDaemonBridge custom delayMs
+    const localCustom = await localBridge.reloadExtension({ delayMs: 250 });
+    assert.deepEqual(localCustom, {
+      reloading: true,
+      delayMs: 250,
+      extensionClientId: "mock-ext-1",
+      extensionVersion: "0.1.0",
+    });
+
+    // 3. WsProxyBridge default delayMs
+    const wsDefault = await wsBridge.reloadExtension();
+    assert.deepEqual(wsDefault, {
+      reloading: true,
+      delayMs: EXTENSION_RELOAD_DELAY_MS,
+      extensionClientId: "mock-ext-1",
+      extensionVersion: "0.1.0",
+    });
+
+    // 4. WsProxyBridge custom delayMs
+    const wsCustom = await wsBridge.reloadExtension({ delayMs: 750 });
+    assert.deepEqual(wsCustom, {
+      reloading: true,
+      delayMs: 750,
+      extensionClientId: "mock-ext-1",
+      extensionVersion: "0.1.0",
+    });
+
+    assert.deepEqual(mockExt.getReloadExtensionCalls(), [
+      { delayMs: undefined },
+      { delayMs: 250 },
+      { delayMs: undefined },
+      { delayMs: 750 },
+    ]);
+
+    // 5. Disconnected extension rejects with EXTENSION_NOT_CONNECTED
+    await mockExt.close();
+    for (let i = 0; i < 40 && daemon.isExtensionConnected(); i += 1) {
+      await delay(10);
+    }
+    assert.equal(daemon.isExtensionConnected(), false);
+
+    await assert.rejects(
+      () => localBridge.reloadExtension(),
+      (err: unknown) =>
+        err instanceof DaemonRpcError && err.code === "EXTENSION_NOT_CONNECTED",
+    );
+
+    await assert.rejects(
+      () => wsBridge.reloadExtension({ delayMs: 200 }),
+      (err: unknown) =>
+        err instanceof DaemonRpcError && err.code === "EXTENSION_NOT_CONNECTED",
+    );
+  } finally {
+    await wsBridge.close();
+    await localBridge.close();
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
   await testPolicyEngine();
   console.error("[selfTest] PASS policyEngine");
@@ -2043,6 +2300,12 @@ async function main(): Promise<void> {
 
   await testChatHistoryStore();
   console.error("[selfTest] PASS chatHistoryStore");
+
+  await testChatHistoryRenameRetry();
+  console.error("[selfTest] PASS chatHistoryRenameRetry");
+
+  await testReloadExtension();
+  console.error("[selfTest] PASS reloadExtension");
 
   await testDaemonHistoryAndOfflineFindFallback();
   console.error("[selfTest] PASS daemonHistoryAndOfflineFindFallback");
