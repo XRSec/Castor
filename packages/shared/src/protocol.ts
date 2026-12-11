@@ -76,6 +76,14 @@ export const RpcMethodSchema = z.enum([
   "ext.reloadExtension",
   "daemon.evaluateApproval",
   "daemon.reportAutoApproval",
+  "daemon.queueGet",
+  "daemon.queueSnapshot",
+  "daemon.queueEnqueue",
+  "daemon.queueMutate",
+  "daemon.queueMigrate",
+  "daemon.queueClaim",
+  "daemon.queueAck",
+  "daemon.queueRollback",
 ]);
 export type RpcMethod = z.infer<typeof RpcMethodSchema>;
 
@@ -486,4 +494,149 @@ export const DaemonReportAutoApprovalResultSchema = z.object({
 });
 export type DaemonReportAutoApprovalResult = z.infer<
   typeof DaemonReportAutoApprovalResultSchema
+>;
+
+// --- Authoritative Backend Message Queue Schemas ---
+
+export const QueuedMessageStatusSchema = z.enum(["pending", "dispatching"]);
+export type QueuedMessageStatus = z.infer<typeof QueuedMessageStatusSchema>;
+
+export const QueuedMessageItemSchema = z.object({
+  id: z.string().min(1),
+  text: z.string().min(1),
+  createdAt: z.number(),
+  status: QueuedMessageStatusSchema,
+  dispatchTabId: z.number().int().optional(),
+  dispatchStartedAt: z.number().optional(),
+});
+export type QueuedMessageItem = z.infer<typeof QueuedMessageItemSchema>;
+
+export const ChatQueueStateSchema = z.object({
+  chatKey: z.string().min(1),
+  items: z.array(QueuedMessageItemSchema),
+  paused: z.boolean(),
+  pauseReason: z.string().optional(),
+  updatedAt: z.number(),
+});
+export type ChatQueueState = z.infer<typeof ChatQueueStateSchema>;
+
+export const DaemonQueueGetParamsSchema = z.object({
+  chatKey: z.string().min(1),
+});
+export type DaemonQueueGetParams = z.infer<typeof DaemonQueueGetParamsSchema>;
+
+export const DaemonQueueResultSchema = z.object({
+  queue: ChatQueueStateSchema,
+});
+export type DaemonQueueResult = z.infer<typeof DaemonQueueResultSchema>;
+
+export const DaemonQueueSnapshotParamsSchema = z.object({}).optional();
+export type DaemonQueueSnapshotParams = z.infer<
+  typeof DaemonQueueSnapshotParamsSchema
+>;
+
+export const DaemonQueueSnapshotResultSchema = z.object({
+  queues: z.record(z.string(), ChatQueueStateSchema),
+});
+export type DaemonQueueSnapshotResult = z.infer<
+  typeof DaemonQueueSnapshotResultSchema
+>;
+
+export const DaemonQueueEnqueueParamsSchema = z.object({
+  chatKey: z.string().min(1),
+  text: z.string().min(1),
+  id: z.string().min(1).optional(),
+  createdAt: z.number().optional(),
+});
+export type DaemonQueueEnqueueParams = z.infer<
+  typeof DaemonQueueEnqueueParamsSchema
+>;
+
+export const DaemonQueueEnqueueResultSchema = z.object({
+  queue: ChatQueueStateSchema,
+  item: QueuedMessageItemSchema,
+});
+export type DaemonQueueEnqueueResult = z.infer<
+  typeof DaemonQueueEnqueueResultSchema
+>;
+
+export const DaemonQueueMutateParamsSchema = z.discriminatedUnion("action", [
+  z.object({
+    chatKey: z.string().min(1),
+    action: z.literal("remove"),
+    itemId: z.string().min(1),
+  }),
+  z.object({
+    chatKey: z.string().min(1),
+    action: z.literal("move"),
+    itemId: z.string().min(1),
+    direction: z.enum(["up", "down"]),
+  }),
+  z.object({
+    chatKey: z.string().min(1),
+    action: z.literal("edit"),
+    itemId: z.string().min(1),
+    text: z.string().min(1),
+  }),
+  z.object({
+    chatKey: z.string().min(1),
+    action: z.literal("clear"),
+  }),
+  z.object({
+    chatKey: z.string().min(1),
+    action: z.literal("setPaused"),
+    paused: z.boolean(),
+    pauseReason: z.string().optional(),
+  }),
+]);
+export type DaemonQueueMutateParams = z.infer<
+  typeof DaemonQueueMutateParamsSchema
+>;
+
+export const DaemonQueueMigrateParamsSchema = z.object({
+  fromChatKey: z.string().min(1),
+  toChatKey: z.string().min(1),
+});
+export type DaemonQueueMigrateParams = z.infer<
+  typeof DaemonQueueMigrateParamsSchema
+>;
+
+export const DaemonQueueMigrateResultSchema = z.object({
+  migrated: z.boolean(),
+  queue: ChatQueueStateSchema,
+});
+export type DaemonQueueMigrateResult = z.infer<
+  typeof DaemonQueueMigrateResultSchema
+>;
+
+export const DaemonQueueClaimParamsSchema = z.object({
+  chatKey: z.string().min(1),
+  tabId: z.number().int(),
+});
+export type DaemonQueueClaimParams = z.infer<
+  typeof DaemonQueueClaimParamsSchema
+>;
+
+export const DaemonQueueClaimResultSchema = z.object({
+  item: QueuedMessageItemSchema.nullable(),
+  queue: ChatQueueStateSchema,
+});
+export type DaemonQueueClaimResult = z.infer<
+  typeof DaemonQueueClaimResultSchema
+>;
+
+export const DaemonQueueAckParamsSchema = z.object({
+  chatKey: z.string().min(1),
+  itemId: z.string().min(1),
+});
+export type DaemonQueueAckParams = z.infer<typeof DaemonQueueAckParamsSchema>;
+
+export const DaemonQueueRollbackParamsSchema = z.object({
+  chatKey: z.string().min(1),
+  itemId: z.string().min(1),
+  pause: z.boolean(),
+  pauseReason: z.string().optional(),
+});
+export type DaemonQueueRollbackParams = z.infer<
+  typeof DaemonQueueRollbackParamsSchema
 >;

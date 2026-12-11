@@ -1,4 +1,9 @@
-import { injectAndSendPrompt } from "./injector.js";
+import {
+  clearCurrentEditor,
+  injectAndSendPrompt,
+  readCurrentEditorText,
+  restoreCurrentEditorText,
+} from "./injector.js";
 
 function assertEqual<T>(actual: T, expected: T, message: string): void {
   if (actual !== expected) {
@@ -162,6 +167,75 @@ class MockInputEvent {
   }
 }
 
+class MockDataTransfer {
+  private store = new Map<string, string>();
+  setData(format: string, data: string): void {
+    this.store.set(format, data);
+  }
+  getData(format: string): string {
+    return this.store.get(format) ?? "";
+  }
+}
+
+class MockClipboardEvent {
+  readonly type: string;
+  readonly clipboardData: MockDataTransfer | undefined;
+  constructor(type: string, init?: { clipboardData?: MockDataTransfer }) {
+    this.type = type;
+    this.clipboardData = init?.clipboardData;
+  }
+}
+
+class MockMutationObserver {
+  static instances: MockMutationObserver[] = [];
+  static activeCount = 0;
+  static totalCreated = 0;
+  static totalDisconnected = 0;
+
+  private readonly callback: (mutations: unknown[], observer: MockMutationObserver) => void;
+  private observing = false;
+
+  constructor(callback: (mutations: unknown[], observer: MockMutationObserver) => void) {
+    this.callback = callback;
+    MockMutationObserver.instances.push(this);
+    MockMutationObserver.totalCreated += 1;
+  }
+
+  observe(_target: unknown, _options?: unknown): void {
+    if (!this.observing) {
+      this.observing = true;
+      MockMutationObserver.activeCount += 1;
+    }
+  }
+
+  disconnect(): void {
+    if (this.observing) {
+      this.observing = false;
+      MockMutationObserver.activeCount -= 1;
+      MockMutationObserver.totalDisconnected += 1;
+    }
+  }
+
+  takeRecords(): unknown[] {
+    return [];
+  }
+
+  static notifyAll(): void {
+    for (const instance of [...MockMutationObserver.instances]) {
+      if (instance.observing) {
+        instance.callback([], instance);
+      }
+    }
+  }
+
+  static resetStats(): void {
+    MockMutationObserver.instances = [];
+    MockMutationObserver.activeCount = 0;
+    MockMutationObserver.totalCreated = 0;
+    MockMutationObserver.totalDisconnected = 0;
+  }
+}
+
 async function run(): Promise<void> {
   const execCalls: Array<{ cmd: string; val?: string }> = [];
   let editor = new MockNode("div", {
@@ -266,6 +340,291 @@ async function run(): Promise<void> {
     "Should emit insertFromPaste InputEvent for multi-line fallback",
   );
   assertEqual(sendBtn.clickCount, 1, "Send button clicked once for multi-line");
+
+  // 3. preserveDraft: true with immediate clear restores single-line draft without re-sending
+  execCalls.length = 0;
+  editor = new MockNode("div", {
+    contenteditable: "true",
+    role: "textbox",
+  });
+  editor.textContent = "用户正在编辑的草稿";
+  sendBtn = new MockButton({ "aria-label": "发送" });
+  let enterKeyCount = 0;
+  editor.addEventListener("keydown", () => {
+    enterKeyCount += 1;
+  });
+  sendBtn.addEventListener("click", () => {
+    editor.textContent = "";
+  });
+
+  const preserveImmediateRes = await injectAndSendPrompt("继续", {
+    preserveDraft: true,
+  });
+  assertTrue(preserveImmediateRes.ok, "Preserve draft immediate clear should succeed");
+  assertEqual(sendBtn.clickCount, 1, "Send button must be clicked only once");
+  assertEqual(enterKeyCount, 0, "Draft restoration must NOT dispatch Enter key");
+  assertEqual(
+    readCurrentEditorText(),
+    "用户正在编辑的草稿",
+    "Unsent user draft must be restored losslessly",
+  );
+
+  // 4. preserveDraft: true with delayed clear (120ms) restores multi-line draft intact
+  editor = new MockNode("div", {
+    contenteditable: "true",
+    role: "textbox",
+  });
+  const multilineDraft = "草稿第一行\n\n草稿第二行：保留缩进  abc";
+  await restoreCurrentEditorText(multilineDraft);
+  assertEqual(
+    readCurrentEditorText(),
+    multilineDraft,
+    "restoreCurrentEditorText should populate multi-line draft",
+  );
+  sendBtn = new MockButton({ "aria-label": "发送" });
+  enterKeyCount = 0;
+  editor.addEventListener("keydown", () => {
+    enterKeyCount += 1;
+  });
+  sendBtn.addEventListener("click", () => {
+    setTimeout(() => {
+      editor.textContent = "";
+    }, 120);
+  });
+
+  const preserveDelayedRes = await injectAndSendPrompt("排队消息 2", {
+    preserveDraft: true,
+  });
+  assertTrue(preserveDelayedRes.ok, "Preserve draft delayed clear should succeed");
+  assertEqual(sendBtn.clickCount, 1, "Send button clicked once on delayed clear");
+  assertEqual(enterKeyCount, 0, "Delayed draft restoration must NOT dispatch Enter key");
+  assertEqual(
+    editor.innerText,
+    multilineDraft,
+    "Delayed Gemini clear must NOT wipe out restored multi-line draft",
+  );
+
+  // 5. preserveDraft: true with whitespace-only draft does NOT pollute cleared editor
+  editor = new MockNode("div", {
+    contenteditable: "true",
+    role: "textbox",
+  });
+  editor.textContent = "   \n  ";
+  sendBtn = new MockButton({ "aria-label": "发送" });
+  sendBtn.addEventListener("click", () => {
+    editor.textContent = "";
+  });
+
+  const emptyDraftRes = await injectAndSendPrompt("排队消息 3", {
+    preserveDraft: true,
+  });
+  assertTrue(emptyDraftRes.ok, "Preserve draft with whitespace draft should succeed");
+  assertEqual(
+    readCurrentEditorText(),
+    "",
+    "Whitespace-only draft must NOT be restored into cleared editor",
+  );
+
+  // 6. clearCurrentEditor helper clears existing draft
+  await restoreCurrentEditorText("待清空草稿");
+  assertEqual(readCurrentEditorText(), "待清空草稿", "Draft set before clearCurrentEditor");
+  assertTrue(clearCurrentEditor(), "clearCurrentEditor returns true when editor exists");
+  assertEqual(readCurrentEditorText(), "", "Editor is empty after clearCurrentEditor");
+
+  // 7. Unfocused/hidden single-line "继续" skips execCommand, uses paste + InputEvent, and clicks send
+  let visibilityState: "visible" | "hidden" = "hidden";
+  let hasFocusValue = false;
+  let editorPresent = true;
+  let stopVisible = false;
+  const stopBtn = new MockButton({ "aria-label": "停止" });
+
+  (globalThis as Record<string, unknown>).DataTransfer = MockDataTransfer;
+  (globalThis as Record<string, unknown>).ClipboardEvent = MockClipboardEvent;
+  (globalThis as Record<string, unknown>).MutationObserver = MockMutationObserver;
+
+  const doc = (globalThis as Record<string, unknown>).document as Record<string, unknown>;
+  Object.defineProperty(doc, "visibilityState", {
+    configurable: true,
+    get: () => visibilityState,
+  });
+  doc.hasFocus = () => hasFocusValue;
+  const baseQuerySelectorAll = doc.querySelectorAll as (selector: string) => unknown[];
+  doc.querySelectorAll = (selector: string) => {
+    if (selector === 'rich-textarea [contenteditable="true"]') {
+      return editorPresent ? [editor] : [];
+    }
+    if (selector === 'button[aria-label*="停止" i]') {
+      return stopVisible ? [stopBtn] : [];
+    }
+    return baseQuerySelectorAll(selector);
+  };
+
+  execCalls.length = 0;
+  editor = new MockNode("div", {
+    contenteditable: "true",
+    role: "textbox",
+  });
+  editor.textContent = "旧内容";
+  sendBtn = new MockButton({ "aria-label": "发送" });
+  const unfocusedEvents: Array<{ type: string; inputType?: string; data?: string | null; pasteText?: string }> = [];
+  editor.addEventListener("paste", (ev) => {
+    if (ev instanceof MockClipboardEvent) {
+      const text = ev.clipboardData?.getData("text/plain") ?? "";
+      unfocusedEvents.push({ type: "paste", pasteText: text });
+      editor.textContent = text;
+    }
+  });
+  editor.addEventListener("input", (ev) => {
+    if (ev instanceof MockInputEvent) {
+      unfocusedEvents.push({
+        type: "input",
+        inputType: ev.inputType,
+        data: ev.data,
+      });
+    }
+  });
+
+  const unfocusedPasteRes = await injectAndSendPrompt("继续");
+  assertTrue(unfocusedPasteRes.ok, "Unfocused single-line paste should succeed");
+  assertEqual(
+    execCalls.length,
+    0,
+    "Unfocused/hidden mode MUST skip execCommand(delete/insertText)",
+  );
+  assertTrue(
+    unfocusedEvents.some((e) => e.type === "paste" && e.pasteText === "继续"),
+    "Unfocused/hidden mode must dispatch ClipboardEvent(paste) with '继续'",
+  );
+  assertTrue(
+    unfocusedEvents.some((e) => e.type === "input" && e.inputType === "deleteContentBackward"),
+    "Unfocused/hidden clearEditable must dispatch deleteContentBackward InputEvent",
+  );
+  assertTrue(
+    unfocusedEvents.some(
+      (e) => e.type === "input" && e.inputType === "insertText" && e.data === "继续",
+    ),
+    "Unfocused/hidden paste must still dispatch matching insertText InputEvent",
+  );
+  assertEqual(sendBtn.clickCount, 1, "Send button clicked once in unfocused paste mode");
+
+  // 8. Unfocused/hidden Quill <p> fallback when paste does not populate DOM
+  execCalls.length = 0;
+  editor = new MockNode("div", {
+    contenteditable: "true",
+    role: "textbox",
+  });
+  sendBtn = new MockButton({ "aria-label": "发送" });
+  const fallbackInputs: MockInputEvent[] = [];
+  editor.addEventListener("input", (ev) => {
+    if (ev instanceof MockInputEvent) {
+      fallbackInputs.push(ev);
+    }
+  });
+
+  const unfocusedFallbackRes = await injectAndSendPrompt("继续");
+  assertTrue(unfocusedFallbackRes.ok, "Unfocused Quill <p> fallback should succeed");
+  assertEqual(execCalls.length, 0, "Unfocused fallback MUST NOT call execCommand");
+  assertEqual(editor.children.length, 1, "Unfocused single-line fallback should build 1 <p> node");
+  assertEqual(editor.children[0]?.tagName, "P", "Fallback child should be <p>");
+  assertEqual(editor.innerText, "继续", "Fallback <p> node must contain '继续'");
+  assertTrue(
+    fallbackInputs.some((e) => e.inputType === "insertText" && e.data === "继续"),
+    "Unfocused fallback must dispatch insertText InputEvent",
+  );
+  assertEqual(sendBtn.clickCount, 1, "Send button clicked once in unfocused fallback mode");
+
+  // 9. Unfocused/hidden preserveDraft: true restores draft losslessly
+  visibilityState = "visible";
+  hasFocusValue = false; // unfocused even when visibilityState is visible
+  editor = new MockNode("div", {
+    contenteditable: "true",
+    role: "textbox",
+  });
+  editor.textContent = "未发送草稿\n第二行";
+  sendBtn = new MockButton({ "aria-label": "发送" });
+  sendBtn.addEventListener("click", () => {
+    editor.textContent = "";
+  });
+
+  const unfocusedPreserveRes = await injectAndSendPrompt("继续", {
+    preserveDraft: true,
+  });
+  assertTrue(unfocusedPreserveRes.ok, "Unfocused preserveDraft should succeed");
+  assertEqual(sendBtn.clickCount, 1, "Send button clicked once with unfocused preserveDraft");
+  assertEqual(
+    readCurrentEditorText(),
+    "未发送草稿\n第二行",
+    "Unfocused preserveDraft must restore multi-line draft losslessly",
+  );
+
+  // 10. MutationObserver immediate submit, waitForInputEditor, and restoreDraftAfterSendClear (zero leaks)
+  MockMutationObserver.resetStats();
+  editorPresent = false;
+  editor = new MockNode("div", {
+    contenteditable: "true",
+    role: "textbox",
+  });
+  editor.textContent = "异步草稿";
+  sendBtn = new MockButton({ "aria-label": "发送" });
+  sendBtn.disabled = true;
+
+  const observerPromise = injectAndSendPrompt("继续", { preserveDraft: true });
+
+  // Step 1: Editor appears via DOM mutation
+  await Promise.resolve();
+  editorPresent = true;
+  MockMutationObserver.notifyAll();
+
+  // Step 2: Send button becomes enabled via attribute mutation
+  await new Promise((r) => setTimeout(r, 10));
+  sendBtn.disabled = false;
+  MockMutationObserver.notifyAll();
+
+  // Step 3: Gemini clears editor asynchronously after click
+  await new Promise((r) => setTimeout(r, 10));
+  editor.textContent = "";
+  MockMutationObserver.notifyAll();
+
+  const observerRes = await observerPromise;
+  assertTrue(observerRes.ok, "MutationObserver-driven flow should succeed");
+  assertEqual(sendBtn.clickCount, 1, "Send button clicked once via MutationObserver");
+  assertEqual(readCurrentEditorText(), "异步草稿", "Draft restored via MutationObserver");
+  assertTrue(
+    MockMutationObserver.totalCreated >= 2,
+    "MutationObserver should be used for waitForInputEditor / submit / draft clear",
+  );
+  assertEqual(
+    MockMutationObserver.activeCount,
+    0,
+    "All MutationObservers must be disconnected (zero leaks)",
+  );
+  assertEqual(
+    MockMutationObserver.totalDisconnected,
+    MockMutationObserver.totalCreated,
+    "Every created MutationObserver must be disconnected",
+  );
+
+  // 11. Transient stopButton clears before send button click
+  MockMutationObserver.resetStats();
+  editorPresent = true;
+  stopVisible = true;
+  editor = new MockNode("div", {
+    contenteditable: "true",
+    role: "textbox",
+  });
+  sendBtn = new MockButton({ "aria-label": "发送" });
+  sendBtn.disabled = true;
+
+  const transientStopPromise = injectAndSendPrompt("继续");
+  await new Promise((r) => setTimeout(r, 15));
+  stopVisible = false;
+  sendBtn.disabled = false;
+  MockMutationObserver.notifyAll();
+
+  const transientStopRes = await transientStopPromise;
+  assertTrue(transientStopRes.ok, "Transient stopButton clearing should allow send button click");
+  assertEqual(sendBtn.clickCount, 1, "Send button clicked once after transient stopButton cleared");
+  assertEqual(MockMutationObserver.activeCount, 0, "Zero observer leaks after transient stopButton");
 
   console.log("[injector.test] PASS");
 }

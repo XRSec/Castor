@@ -43,9 +43,14 @@ const RELOAD_HYDRATION_SETTLE_MS = 2000;
 const RELOAD_ACTION_BAR_WAIT_MS = 1500;
 const POLL_STEP_MS = 200;
 const PASSIVE_PREVIEW_STABLE_MS = 1500;
+const AUTO_CONTINUE_STOP_CLEAR_TIMEOUT_MS = 1000;
+const AUTO_CONTINUE_STOP_CLEAR_STEP_MS = 50;
+const AUTO_CONTINUE_INJECT_MAX_ATTEMPTS = 3;
+const AUTO_CONTINUE_INJECT_RETRY_DELAY_MS = 120;
 
 export type PromptInjector = (
   prompt: string,
+  options?: { preserveDraft?: boolean },
 ) => Promise<{ ok: boolean; error?: string }>;
 
 export interface DispatchOptions {
@@ -55,6 +60,7 @@ export interface DispatchOptions {
   baselineTurnCount?: number;
   baselineUserQueryCount?: number;
   isAutoContinue?: boolean;
+  preserveDraft?: boolean;
 }
 
 export interface ReconcileTimingOptions {
@@ -227,6 +233,15 @@ function hasActionBarWithCopyOnLatestResponse(): boolean {
   return false;
 }
 
+function isLatestResponseActionBarOrFooterReady(): boolean {
+  if (hasActionBarWithCopyOnLatestResponse()) {
+    return true;
+  }
+  const responses = queryAllProbe("modelResponses");
+  const latest = responses.elements[responses.elements.length - 1];
+  return Boolean(latest && hasResponseFooterComplete(latest));
+}
+
 function detectStreamingIndicator(acknowledgedStaleNodes: WeakSet<Element>): {
   element: Element | null;
   onlyAriaBusy: boolean;
@@ -315,6 +330,7 @@ export class TurnFsmController {
 
   private autoContinueCount = 0;
   private autoContinueInFlight = false;
+  private awaitingPreInjectStopClear = false;
   private isCastorManagedPrompt = false;
   private defaultInjector?: PromptInjector;
   private lastInjector?: PromptInjector;
@@ -389,6 +405,7 @@ export class TurnFsmController {
         this.actionBarStableSince = null;
         this.autoContinueCount = 0;
         this.autoContinueInFlight = false;
+        this.awaitingPreInjectStopClear = false;
         this.isCastorManagedPrompt = false;
         this.internalReloadPending = false;
         this.networkStreamEofSeen = false;
@@ -493,6 +510,7 @@ export class TurnFsmController {
     this.evaluatedSignatures.clear();
     this.autoContinueCount = 0;
     this.autoContinueInFlight = false;
+    this.awaitingPreInjectStopClear = false;
     this.isCastorManagedPrompt = false;
     this.internalReloadPending = false;
     this.updatedAt = Date.now();
@@ -536,6 +554,7 @@ export class TurnFsmController {
     }
     this.autoContinueCount = 0;
     this.autoContinueInFlight = false;
+    this.awaitingPreInjectStopClear = false;
     this.isCastorManagedPrompt = false;
     this.clearWatchdogTimers();
     this.resolveAttemptWaiter(false);
@@ -571,6 +590,7 @@ export class TurnFsmController {
     this.internalReloadPending = false;
     this.autoContinueCount = 0;
     this.autoContinueInFlight = false;
+    this.awaitingPreInjectStopClear = false;
     this.turnActive = true;
     this.sawActivePhase = false;
     this.actionBarStableSince = null;
@@ -613,6 +633,7 @@ export class TurnFsmController {
       : undefined;
     this.reloadAttempted = options?.preserveReloadAttempted ?? false;
     this.extractedMarkdown = undefined;
+    this.awaitingPreInjectStopClear = false;
     this.turnActive = true;
     this.sawActivePhase = false;
     this.actionBarStableSince = null;
@@ -634,25 +655,50 @@ export class TurnFsmController {
 
     this.transitionTo(TurnState.DISPATCHING);
 
-    let firstResult: { ok: boolean; error?: string };
-    try {
-      firstResult = await injector(prompt);
-    } catch (err) {
-      firstResult = {
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      };
+    const injectorOptions = options?.preserveDraft
+      ? { preserveDraft: true }
+      : undefined;
+
+    if (options?.isAutoContinue) {
+      this.awaitingPreInjectStopClear = true;
+      let stopWaitStatus: "ok" | "superseded" | "drifted" = "ok";
+      try {
+        stopWaitStatus = await this.waitForStopButtonToClear(
+          gen,
+          AUTO_CONTINUE_STOP_CLEAR_TIMEOUT_MS,
+        );
+      } finally {
+        this.awaitingPreInjectStopClear = false;
+      }
+      if (stopWaitStatus === "superseded") {
+        return { ok: false, error: "Dispatch superseded" };
+      }
+      if (stopWaitStatus === "drifted") {
+        return {
+          ok: false,
+          error: "Navigated away from chat during prompt injection",
+        };
+      }
     }
 
-    if (gen !== this.dispatchGeneration) {
+    const injectOutcome = await this.invokeInjectorWithAutoContinueRetries(
+      gen,
+      prompt,
+      injector,
+      injectorOptions,
+      Boolean(options?.isAutoContinue),
+    );
+    if (injectOutcome.aborted === "superseded") {
       return { ok: false, error: "Dispatch superseded" };
     }
-    if (this.checkDriftDuringTurn()) {
+    if (injectOutcome.aborted === "drifted") {
       return {
         ok: false,
         error: "Navigated away from chat during prompt injection",
       };
     }
+
+    const firstResult = injectOutcome.result;
 
     if (
       !firstResult.ok &&
@@ -669,8 +715,93 @@ export class TurnFsmController {
       return { ok: false, error: this.error };
     }
 
-    void this.runDispatchRetryLoop(gen, prompt, injector);
+    void this.runDispatchRetryLoop(gen, prompt, injector, injectorOptions);
     return { ok: true };
+  }
+
+  private async waitForStopButtonToClear(
+    gen: number,
+    timeoutMs: number,
+  ): Promise<"ok" | "superseded" | "drifted"> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (gen !== this.dispatchGeneration || !this.turnActive) {
+        return "superseded";
+      }
+      if (this.checkDriftDuringTurn()) {
+        return "drifted";
+      }
+      if (!queryProbe("stopButton", document, { visibleOnly: true }).element) {
+        return "ok";
+      }
+      await sleep(AUTO_CONTINUE_STOP_CLEAR_STEP_MS);
+    }
+    if (gen !== this.dispatchGeneration || !this.turnActive) {
+      return "superseded";
+    }
+    if (this.checkDriftDuringTurn()) {
+      return "drifted";
+    }
+    return "ok";
+  }
+
+  private async invokeInjectorWithAutoContinueRetries(
+    gen: number,
+    prompt: string,
+    injector: PromptInjector,
+    injectorOptions: { preserveDraft?: boolean } | undefined,
+    isAutoContinue: boolean,
+  ): Promise<{
+    result: { ok: boolean; error?: string };
+    aborted?: "superseded" | "drifted";
+  }> {
+    const maxAttempts = isAutoContinue ? AUTO_CONTINUE_INJECT_MAX_ATTEMPTS : 1;
+    let lastResult: { ok: boolean; error?: string } = {
+      ok: false,
+      error: "Failed to inject and send prompt",
+    };
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (gen !== this.dispatchGeneration || !this.turnActive) {
+        return { result: lastResult, aborted: "superseded" };
+      }
+      if (this.checkDriftDuringTurn()) {
+        return { result: lastResult, aborted: "drifted" };
+      }
+
+      try {
+        lastResult = injectorOptions
+          ? await injector(prompt, injectorOptions)
+          : await injector(prompt);
+      } catch (err) {
+        lastResult = {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      if (gen !== this.dispatchGeneration || !this.turnActive) {
+        return { result: lastResult, aborted: "superseded" };
+      }
+      if (this.checkDriftDuringTurn()) {
+        return { result: lastResult, aborted: "drifted" };
+      }
+
+      if (
+        lastResult.ok ||
+        this.attemptAckSeen ||
+        this.hasStrongActiveDomSignal() ||
+        this.isTurnAlreadyCommittedInDom()
+      ) {
+        return { result: lastResult };
+      }
+
+      if (attempt < maxAttempts) {
+        await sleep(AUTO_CONTINUE_INJECT_RETRY_DELAY_MS);
+      }
+    }
+
+    return { result: lastResult };
   }
 
   handleNetworkEvent(detail: StreamNetworkEventDetail): void {
@@ -763,6 +894,9 @@ export class TurnFsmController {
     this.reloadAttempted = true;
     this.reconciledAfterReload = true;
     this.extractedMarkdown = undefined;
+    this.autoContinueCount = 0;
+    this.autoContinueInFlight = false;
+    this.awaitingPreInjectStopClear = false;
     this.turnActive = true;
     this.sawActivePhase = false;
     this.error = undefined;
@@ -829,6 +963,9 @@ export class TurnFsmController {
     this.sawActivePhase = false;
     this.actionBarStableSince = null;
     this.pendingApproval = undefined;
+    this.autoContinueCount = 0;
+    this.autoContinueInFlight = false;
+    this.awaitingPreInjectStopClear = false;
     this.error = undefined;
 
     // Enter STREAMING so Web Lock stays held and terminal IDLE/ERROR transition emits an event.
@@ -891,7 +1028,7 @@ export class TurnFsmController {
             this.evaluateTick();
             return;
           }
-          if (hasActionBarWithCopyOnLatestResponse()) {
+          if (isLatestResponseActionBarOrFooterReady()) {
             break;
           }
           await sleep(pollIntervalMs);
@@ -908,6 +1045,14 @@ export class TurnFsmController {
 
         const extracted = await extractLatestMarkdown();
         if (params.gen !== this.dispatchGeneration || !this.turnActive) {
+          return;
+        }
+        if (
+          await this.tryAutoContinueAfterReconcile(
+            extracted.markdown,
+            params.injector,
+          )
+        ) {
           return;
         }
         this.extractedMarkdown = extracted.markdown;
@@ -957,6 +1102,14 @@ export class TurnFsmController {
       if (params.gen !== this.dispatchGeneration || !this.turnActive) {
         return;
       }
+      if (
+        await this.tryAutoContinueAfterReconcile(
+          extracted.markdown,
+          params.injector,
+        )
+      ) {
+        return;
+      }
       this.extractedMarkdown = extracted.markdown;
       this.turnActive = false;
       this.sawActivePhase = false;
@@ -997,6 +1150,40 @@ export class TurnFsmController {
     this.pendingApproval = undefined;
     this.error = `Detached turn for chat ${params.chatId} did not produce a new response`;
     this.transitionTo(TurnState.ERROR);
+  }
+
+  private async tryAutoContinueAfterReconcile(
+    extractedMarkdown: string,
+    paramInjector?: PromptInjector,
+  ): Promise<boolean> {
+    const candidateText = extractedMarkdown || readPreviewText();
+    const injector = paramInjector ?? this.defaultInjector ?? this.lastInjector;
+    if (
+      !injector ||
+      this.autoContinueInFlight ||
+      this.autoContinueCount >= MAX_AUTO_CONTINUE_ROUNDS ||
+      !shouldAutoContinueReply(candidateText)
+    ) {
+      return false;
+    }
+
+    this.extractedMarkdown = extractedMarkdown;
+    this.autoContinueCount += 1;
+    this.autoContinueInFlight = true;
+    this.actionBarStableSince = null;
+    this.sawActivePhase = false;
+    console.log(
+      `[Castor][FSM] Auto-continue triggered (${this.autoContinueCount}/${MAX_AUTO_CONTINUE_ROUNDS})`,
+    );
+    try {
+      await this.dispatchPromptWithAck(AUTO_CONTINUE_PROMPT, injector, {
+        isAutoContinue: true,
+        preserveDraft: true,
+      });
+    } finally {
+      this.autoContinueInFlight = false;
+    }
+    return true;
   }
 
   getSnapshot(): TurnSnapshot {
@@ -1046,6 +1233,7 @@ export class TurnFsmController {
     gen: number,
     prompt: string,
     injector: PromptInjector,
+    injectorOptions?: { preserveDraft?: boolean },
   ): Promise<void> {
     for (let retry = 0; retry <= MAX_DISPATCH_RETRIES; retry++) {
       if (
@@ -1089,7 +1277,11 @@ export class TurnFsmController {
         }
 
         try {
-          await injector(prompt);
+          if (injectorOptions) {
+            await injector(prompt, injectorOptions);
+          } else {
+            await injector(prompt);
+          }
         } catch {
           // Continue to wait/next retry if injection threw transiently.
         }
@@ -1274,7 +1466,7 @@ export class TurnFsmController {
     const currentResponseCount = queryAllProbe("modelResponses").count;
     if (
       currentResponseCount >= this.turnCountBefore + 1 &&
-      hasActionBarWithCopyOnLatestResponse()
+      isLatestResponseActionBarOrFooterReady()
     ) {
       return;
     }
@@ -1478,11 +1670,12 @@ export class TurnFsmController {
     this.error = undefined;
     this.autoContinueCount = 0;
     this.autoContinueInFlight = false;
+    this.awaitingPreInjectStopClear = false;
     this.evaluatedSignatures.clear();
   }
 
   private evaluateTick(): void {
-    if (this.checkDriftDuringTurn()) {
+    if (this.checkDriftDuringTurn() || this.awaitingPreInjectStopClear) {
       return;
     }
 
@@ -1526,6 +1719,7 @@ export class TurnFsmController {
     const latestHasFooterComplete = Boolean(
       latestResponse && hasResponseFooterComplete(latestResponse),
     );
+    const hasCompletionSignal = hasCopyBar || latestHasFooterComplete;
 
     const isLikelyActiveStart =
       Boolean(approvalCard || toolCard || stopBtn || streamingEl) &&
@@ -1542,7 +1736,7 @@ export class TurnFsmController {
       (streamingEl && !streamingSignal.onlyAriaBusy)
     ) {
       this.actionBarStableSince = null;
-    } else if (hasCopyBar) {
+    } else if (hasCompletionSignal) {
       if (this.actionBarStableSince === null) {
         this.actionBarStableSince = now;
       }
@@ -1697,16 +1891,16 @@ export class TurnFsmController {
           currentPreview !== this.baselinePreviewText);
 
       const readyViaActionBar =
-        hasCopyBar &&
+        hasCompletionSignal &&
         this.actionBarStableSince !== null &&
         now - this.actionBarStableSince >= ACTION_BAR_STABLE_MS;
       const readyViaStaleOverride =
         staleAriaBusyOverride && latestResponseHasCompleteMarker;
 
-      if (responseProgressed && (hasCopyBar || readyViaStaleOverride)) {
+      if (responseProgressed && (hasCompletionSignal || readyViaStaleOverride)) {
         this.disarmStallWatchdog();
         this.resolveAttemptWaiter(true);
-        if (hasCopyBar && this.actionBarStableSince === null) {
+        if (hasCompletionSignal && this.actionBarStableSince === null) {
           this.actionBarStableSince = now;
         }
         if (readyViaActionBar || readyViaStaleOverride) {
@@ -1732,6 +1926,7 @@ export class TurnFsmController {
             );
             void this.dispatchPromptWithAck(AUTO_CONTINUE_PROMPT, injector, {
               isAutoContinue: true,
+              preserveDraft: true,
             }).finally(() => {
               this.autoContinueInFlight = false;
             });

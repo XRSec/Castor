@@ -9,6 +9,14 @@ import {
   CastorReloadExtensionParamsSchema,
   ChatIdAssignedPayloadSchema,
   DaemonEvaluateApprovalParamsSchema,
+  DaemonQueueAckParamsSchema,
+  DaemonQueueClaimParamsSchema,
+  DaemonQueueEnqueueParamsSchema,
+  DaemonQueueGetParamsSchema,
+  DaemonQueueMigrateParamsSchema,
+  DaemonQueueMutateParamsSchema,
+  DaemonQueueRollbackParamsSchema,
+  DaemonQueueSnapshotParamsSchema,
   DaemonReportAutoApprovalParamsSchema,
   HEARTBEAT_INTERVAL_MS,
   HelloMessageSchema,
@@ -52,6 +60,7 @@ import { ChatHistoryStore } from "./chatHistoryStore.js";
 import type { CastorServerConfig } from "./config.js";
 import { KeyedMutex, NEW_CHAT_MUTEX_KEY } from "./mutex.js";
 import type { PolicyEngine } from "./policyEngine.js";
+import { QueueStore } from "./queueStore.js";
 
 function isPendingChatId(chatId: string): boolean {
   const trimmed = chatId.trim();
@@ -143,6 +152,7 @@ export class CastorDaemon {
   private readonly config: CastorServerConfig;
   private readonly policyEngine: PolicyEngine;
   private readonly chatHistory: ChatHistoryStore;
+  private readonly queueStore: QueueStore;
   private readonly mutex = new KeyedMutex();
   private readonly startedAt = Date.now();
 
@@ -167,6 +177,7 @@ export class CastorDaemon {
     this.config = config;
     this.policyEngine = policyEngine;
     this.chatHistory = new ChatHistoryStore(config.historyPath);
+    this.queueStore = new QueueStore(config.queuePath);
     this.actualPort = config.wsPort;
   }
 
@@ -556,6 +567,122 @@ export class CastorDaemon {
             };
           }
           sendOk({ recorded: true });
+          return;
+        }
+
+        case "daemon.queueGet": {
+          if (record.role !== "extension") {
+            sendError(
+              "UNAUTHORIZED",
+              "Only extension clients may call daemon.queueGet",
+            );
+            return;
+          }
+          const params = DaemonQueueGetParamsSchema.parse(req.params);
+          sendOk({ queue: this.queueStore.getQueue(params.chatKey) });
+          return;
+        }
+
+        case "daemon.queueSnapshot": {
+          if (record.role !== "extension") {
+            sendError(
+              "UNAUTHORIZED",
+              "Only extension clients may call daemon.queueSnapshot",
+            );
+            return;
+          }
+          DaemonQueueSnapshotParamsSchema.parse(req.params);
+          sendOk({ queues: this.queueStore.snapshot() });
+          return;
+        }
+
+        case "daemon.queueEnqueue": {
+          if (record.role !== "extension") {
+            sendError(
+              "UNAUTHORIZED",
+              "Only extension clients may call daemon.queueEnqueue",
+            );
+            return;
+          }
+          const params = DaemonQueueEnqueueParamsSchema.parse(req.params);
+          const result = this.queueStore.enqueue(params);
+          sendOk(result);
+          return;
+        }
+
+        case "daemon.queueMutate": {
+          if (record.role !== "extension") {
+            sendError(
+              "UNAUTHORIZED",
+              "Only extension clients may call daemon.queueMutate",
+            );
+            return;
+          }
+          const params = DaemonQueueMutateParamsSchema.parse(req.params);
+          const queue = this.queueStore.mutate(params);
+          sendOk({ queue });
+          return;
+        }
+
+        case "daemon.queueMigrate": {
+          if (record.role !== "extension") {
+            sendError(
+              "UNAUTHORIZED",
+              "Only extension clients may call daemon.queueMigrate",
+            );
+            return;
+          }
+          const params = DaemonQueueMigrateParamsSchema.parse(req.params);
+          const result = this.queueStore.migrate(
+            params.fromChatKey,
+            params.toChatKey,
+          );
+          sendOk(result);
+          return;
+        }
+
+        case "daemon.queueClaim": {
+          if (record.role !== "extension") {
+            sendError(
+              "UNAUTHORIZED",
+              "Only extension clients may call daemon.queueClaim",
+            );
+            return;
+          }
+          const params = DaemonQueueClaimParamsSchema.parse(req.params);
+          const result = this.queueStore.claimNext(params.chatKey, params.tabId);
+          sendOk(result);
+          return;
+        }
+
+        case "daemon.queueAck": {
+          if (record.role !== "extension") {
+            sendError(
+              "UNAUTHORIZED",
+              "Only extension clients may call daemon.queueAck",
+            );
+            return;
+          }
+          const params = DaemonQueueAckParamsSchema.parse(req.params);
+          const queue = this.queueStore.ackDispatched(
+            params.chatKey,
+            params.itemId,
+          );
+          sendOk({ queue });
+          return;
+        }
+
+        case "daemon.queueRollback": {
+          if (record.role !== "extension") {
+            sendError(
+              "UNAUTHORIZED",
+              "Only extension clients may call daemon.queueRollback",
+            );
+            return;
+          }
+          const params = DaemonQueueRollbackParamsSchema.parse(req.params);
+          const queue = this.queueStore.rollbackDispatched(params);
+          sendOk({ queue });
           return;
         }
 

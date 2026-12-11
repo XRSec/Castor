@@ -29,6 +29,7 @@ import {
 } from "./mcpServer.js";
 import { KeyedMutex, NEW_CHAT_MUTEX_KEY } from "./mutex.js";
 import { PolicyEngine } from "./policyEngine.js";
+import { CRASH_RECOVERY_PAUSE_REASON, QueueStore } from "./queueStore.js";
 import { LocalDaemonBridge, WsProxyBridge } from "./rpcBridge.js";
 
 function delay(ms: number): Promise<void> {
@@ -2291,6 +2292,282 @@ async function testReloadExtension(): Promise<void> {
   }
 }
 
+async function callWsRpc(
+  ws: WebSocket,
+  method: RpcRequest["method"],
+  params?: unknown,
+): Promise<{ ok: boolean; result?: unknown; error?: { code: string; message: string } }> {
+  const id = randomUUID();
+  return new Promise((resolve, reject) => {
+    const onMessage = (raw: Buffer | string) => {
+      const parsed = WireMessageSchema.parse(
+        JSON.parse(typeof raw === "string" ? raw : raw.toString("utf8")),
+      );
+      if (parsed.type === "rpc_response" && parsed.id === id) {
+        ws.off("message", onMessage);
+        resolve({
+          ok: parsed.ok,
+          ...(parsed.result !== undefined ? { result: parsed.result } : {}),
+          ...(parsed.error !== undefined ? { error: parsed.error } : {}),
+        });
+      }
+    };
+    ws.on("message", onMessage);
+    ws.once("error", reject);
+    ws.send(
+      JSON.stringify({
+        type: "rpc_request",
+        id,
+        method,
+        ...(params !== undefined ? { params } : {}),
+      }),
+    );
+  });
+}
+
+async function openHelloWs(
+  url: string,
+  role: "extension" | "proxy",
+  clientId: string,
+): Promise<WebSocket> {
+  const ws = new WebSocket(url);
+  await new Promise<void>((resolve, reject) => {
+    ws.once("open", () => resolve());
+    ws.once("error", reject);
+  });
+  const ackPromise = new Promise<void>((resolve) => {
+    const onMsg = (raw: Buffer | string) => {
+      const parsed = WireMessageSchema.parse(
+        JSON.parse(typeof raw === "string" ? raw : raw.toString("utf8")),
+      );
+      if (parsed.type === "hello_ack") {
+        ws.off("message", onMsg);
+        resolve();
+      }
+    };
+    ws.on("message", onMsg);
+  });
+  ws.send(
+    JSON.stringify({
+      type: "hello",
+      role,
+      clientId,
+      version: "0.1.0",
+    }),
+  );
+  await ackPromise;
+  return ws;
+}
+
+async function testQueueStoreAndDaemonRpc(): Promise<void> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "castor-queue-test-"));
+  const customPolicyPath = path.join(tmpDir, "policy.json");
+  fs.writeFileSync(customPolicyPath, JSON.stringify({ version: 1, rules: [] }));
+
+  try {
+    // 1. Config anchors .castor-queues.json next to policyPath and honors --queue-path
+    const anchoredCfg = loadConfig({ argv: ["--policy", customPolicyPath] });
+    assert.equal(
+      anchoredCfg.queuePath,
+      path.join(tmpDir, ".castor-queues.json"),
+    );
+    const cliQueuePath = path.join(tmpDir, "custom-queues.json");
+    const overriddenCfg = loadConfig({
+      argv: ["--policy", customPolicyPath, "--queue-path", cliQueuePath],
+    });
+    assert.equal(overriddenCfg.queuePath, cliQueuePath);
+
+    // 2. QueueStore unit persistence, FIFO mutations, rename retry, and crash recovery
+    let renameAttempts = 0;
+    const queueFilePath = path.join(tmpDir, "store-queues.json");
+    const store = new QueueStore(queueFilePath, {
+      renameOptions: {
+        baseDelayMs: 0,
+        renameFn: (oldPath, newPath) => {
+          renameAttempts += 1;
+          if (renameAttempts === 1) {
+            throw Object.assign(new Error("EPERM transient"), { code: "EPERM" });
+          }
+          fs.renameSync(oldPath, newPath);
+        },
+        sleepFn: () => {},
+      },
+    });
+
+    const first = store.enqueue({ chatKey: "tab:11", text: "First\nline 2", id: "q1", createdAt: 100 });
+    const dup = store.enqueue({ chatKey: "tab:11", text: "First\nline 2", id: "q1", createdAt: 100 });
+    assert.equal(first.queue.items.length, 1);
+    assert.equal(dup.queue.items.length, 1, "Idempotent enqueue by item id");
+
+    const second = store.enqueue({ chatKey: "tab:11", text: "Second", id: "q2", createdAt: 200 });
+    assert.equal(second.queue.items.length, 2);
+
+    const moved = store.mutate({ chatKey: "tab:11", action: "move", itemId: "q2", direction: "up" });
+    assert.deepEqual(
+      moved.items.map((i) => i.id),
+      ["q2", "q1"],
+    );
+    const edited = store.mutate({ chatKey: "tab:11", action: "edit", itemId: "q2", text: "Second edited" });
+    assert.equal(edited.items[0]?.text, "Second edited");
+
+    const migrated = store.migrate("tab:11", "chat-real-1");
+    assert.equal(migrated.migrated, true);
+    assert.equal(store.getQueue("tab:11").items.length, 0);
+    assert.deepEqual(
+      migrated.queue.items.map((i) => i.id),
+      ["q2", "q1"],
+    );
+
+    const claimed = store.claimNext("chat-real-1", 11);
+    assert.equal(claimed.item?.id, "q2");
+    assert.equal(claimed.item?.status, "dispatching");
+    const reentrantClaim = store.claimNext("chat-real-1", 11);
+    assert.equal(reentrantClaim.item, null, "Must refuse concurrent claim while dispatching");
+
+    // Simulate process restart with lingering dispatching item -> recovered as pending + paused
+    const reloaded = new QueueStore(queueFilePath);
+    const recoveredQueue = reloaded.getQueue("chat-real-1");
+    assert.equal(recoveredQueue.paused, true);
+    assert.equal(recoveredQueue.pauseReason, CRASH_RECOVERY_PAUSE_REASON);
+    assert.equal(recoveredQueue.items[0]?.status, "pending");
+    assert.equal(recoveredQueue.items[0]?.dispatchTabId, undefined);
+    assert.equal(reloaded.claimNext("chat-real-1", 11).item, null, "Paused queue must not claim");
+
+    // Unpause, claim, rollback (non-pause then pause), unpause, claim & ack
+    reloaded.mutate({ chatKey: "chat-real-1", action: "setPaused", paused: false });
+    const c1 = reloaded.claimNext("chat-real-1", 11);
+    assert.equal(c1.item?.id, "q2");
+    const rbBusy = reloaded.rollbackDispatched({
+      chatKey: "chat-real-1",
+      itemId: "q2",
+      pause: false,
+    });
+    assert.equal(rbBusy.paused, false);
+    assert.equal(rbBusy.items[0]?.status, "pending");
+
+    const c2 = reloaded.claimNext("chat-real-1", 11);
+    assert.equal(c2.item?.id, "q2");
+    const rbFail = reloaded.rollbackDispatched({
+      chatKey: "chat-real-1",
+      itemId: "q2",
+      pause: true,
+      pauseReason: "Inject failed",
+    });
+    assert.equal(rbFail.paused, true);
+    assert.equal(rbFail.pauseReason, "Inject failed");
+
+    reloaded.mutate({ chatKey: "chat-real-1", action: "setPaused", paused: false });
+    const c3 = reloaded.claimNext("chat-real-1", 11);
+    assert.equal(c3.item?.id, "q2");
+    const acked = reloaded.ackDispatched("chat-real-1", "q2");
+    assert.deepEqual(
+      acked.items.map((i) => i.id),
+      ["q1"],
+    );
+
+    // 3. End-to-end Daemon WS RPC tests for daemon.queue*
+    const daemonQueuePath = path.join(tmpDir, "daemon-queues.json");
+    const daemonHistoryPath = path.join(tmpDir, "daemon-chats.json");
+    const daemonConfig = loadConfig({
+      overrides: {
+        wsPort: 0,
+        policyPath: customPolicyPath,
+        historyPath: daemonHistoryPath,
+        queuePath: daemonQueuePath,
+      },
+    });
+    const daemon = new CastorDaemon(
+      daemonConfig,
+      new PolicyEngine(daemonConfig.policyPath),
+    );
+    await daemon.start();
+    const wsUrl = `ws://127.0.0.1:${daemon.getPort()}`;
+    const extWs = await openHelloWs(wsUrl, "extension", "ext-queue-test");
+    const proxyWs = await openHelloWs(wsUrl, "proxy", "proxy-queue-test");
+
+    try {
+      const unauth = await callWsRpc(proxyWs, "daemon.queueGet", {
+        chatKey: "chat-rpc-1",
+      });
+      assert.equal(unauth.ok, false);
+      assert.equal(unauth.error?.code, "UNAUTHORIZED");
+
+      const enq1 = await callWsRpc(extWs, "daemon.queueEnqueue", {
+        chatKey: "tab:50",
+        text: "RPC msg 1",
+        id: "rpc-1",
+        createdAt: 1000,
+      });
+      assert.equal(enq1.ok, true);
+      const enq2 = await callWsRpc(extWs, "daemon.queueEnqueue", {
+        chatKey: "tab:50",
+        text: "RPC msg 2",
+        id: "rpc-2",
+        createdAt: 2000,
+      });
+      assert.equal(enq2.ok, true);
+
+      const mig = await callWsRpc(extWs, "daemon.queueMigrate", {
+        fromChatKey: "tab:50",
+        toChatKey: "chat-rpc-1",
+      });
+      assert.equal(mig.ok, true);
+      assert.equal((mig.result as { migrated: boolean }).migrated, true);
+
+      const snap = await callWsRpc(extWs, "daemon.queueSnapshot", {});
+      assert.equal(snap.ok, true);
+      const queues = (snap.result as { queues: Record<string, { items: unknown[] }> }).queues;
+      assert.equal(queues["chat-rpc-1"]?.items.length, 2);
+
+      const mutEdit = await callWsRpc(extWs, "daemon.queueMutate", {
+        chatKey: "chat-rpc-1",
+        action: "edit",
+        itemId: "rpc-2",
+        text: "RPC msg 2 updated",
+      });
+      assert.equal(mutEdit.ok, true);
+
+      const claim = await callWsRpc(extWs, "daemon.queueClaim", {
+        chatKey: "chat-rpc-1",
+        tabId: 50,
+      });
+      assert.equal(claim.ok, true);
+      assert.equal((claim.result as { item: { id: string } | null }).item?.id, "rpc-1");
+
+      const ack = await callWsRpc(extWs, "daemon.queueAck", {
+        chatKey: "chat-rpc-1",
+        itemId: "rpc-1",
+      });
+      assert.equal(ack.ok, true);
+
+      const getRes = await callWsRpc(extWs, "daemon.queueGet", {
+        chatKey: "chat-rpc-1",
+      });
+      assert.equal(getRes.ok, true);
+      const remaining = (getRes.result as { queue: { items: Array<{ id: string; text: string }> } }).queue.items;
+      assert.equal(remaining.length, 1);
+      assert.equal(remaining[0]?.id, "rpc-2");
+      assert.equal(remaining[0]?.text, "RPC msg 2 updated");
+
+      const clearRes = await callWsRpc(extWs, "daemon.queueMutate", {
+        chatKey: "chat-rpc-1",
+        action: "clear",
+      });
+      assert.equal(clearRes.ok, true);
+      assert.equal(
+        (clearRes.result as { queue: { items: unknown[] } }).queue.items.length,
+        0,
+      );
+    } finally {
+      extWs.close();
+      proxyWs.close();
+      await daemon.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
   await testPolicyEngine();
   console.error("[selfTest] PASS policyEngine");
@@ -2306,6 +2583,9 @@ async function main(): Promise<void> {
 
   await testReloadExtension();
   console.error("[selfTest] PASS reloadExtension");
+
+  await testQueueStoreAndDaemonRpc();
+  console.error("[selfTest] PASS queueStoreAndDaemonRpc");
 
   await testDaemonHistoryAndOfflineFindFallback();
   console.error("[selfTest] PASS daemonHistoryAndOfflineFindFallback");

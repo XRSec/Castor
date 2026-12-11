@@ -4,7 +4,12 @@ import {
   type SessionObservedReason,
 } from "@castor/shared";
 import { extractLatestMarkdown } from "../dom/extractor.js";
-import { injectAndSendPrompt } from "../dom/injector.js";
+import {
+  clearCurrentEditor,
+  injectAndSendPrompt,
+  readCurrentEditorText,
+  restoreCurrentEditorText,
+} from "../dom/injector.js";
 import {
   collectDebugDumpDom,
   findProbeAncestor,
@@ -14,10 +19,13 @@ import {
   CASTOR_ALLOW_UNLOAD_EVENT,
   CASTOR_NETWORK_EVENT,
   type BgToContentMessage,
+  type ContentToBgMessage,
   type DraftStatusContentResponse,
   type HandoffNavigationResponse,
   type OpenChatsResponse,
+  type QueueActionResponse,
   type ScrapeSidebarTopResponse,
+  type SendPromptContentResponse,
   type StreamNetworkEventDetail,
 } from "../shared/messages.js";
 import { safeSendRuntimeMessage } from "./approval.js";
@@ -29,6 +37,11 @@ import {
 } from "./chatFinder.js";
 import { CastorDevModeUi } from "./devmodeUi.js";
 import { TurnFsmController, getCleanPageTitle } from "./fsm.js";
+import {
+  doesQueueUpdateMatchPage,
+  shouldInterceptEnterToEnqueue,
+} from "./queueLogic.js";
+import { CastorQueueUi } from "./queueUi.js";
 
 const SIDEBAR_ACTIVE_POLL_MS = 8000;
 const CASTOR_ISOLATED_SUPERSEDED_EVENT = "castor:isolated-superseded";
@@ -61,20 +74,29 @@ declare global {
   const knownOpenChatIds = new Set<string>();
 
   let devmodeUi: CastorDevModeUi | null = null;
+  let queueUi: CastorQueueUi | null = null;
   let urlWatchTimer: ReturnType<typeof setInterval> | null = null;
   let sidebarSenseTimer: ReturnType<typeof setInterval> | null = null;
   let titleObserver: MutationObserver | null = null;
   let lastObservedHref = window.location.href;
-  let lastObservedChatId = parseGeminiUrl(lastObservedHref).chatId;
+  const initialParsed = parseGeminiUrl(lastObservedHref);
+  let lastObservedChatId = initialParsed.chatId;
+  let lastObservedRoute = initialParsed.route;
   let lastObservedTitle = getCleanPageTitle(lastObservedChatId);
+  let enqueueInFlight = false;
 
   let onDocumentClick: ((event: MouseEvent) => void) | null = null;
   let onDocumentKeyDown: ((event: KeyboardEvent) => void) | null = null;
+  let onDocumentInput: ((event: Event) => void) | null = null;
+  let onVisibilityChange: (() => void) | null = null;
+  let onWindowFocus: (() => void) | null = null;
   let onWindowBeforeUnload: ((event: BeforeUnloadEvent) => void) | null = null;
   let onSuperseded: ((event: Event) => void) | null = null;
 
   function shutdownIsolatedRuntime(): void {
     fsm.stop();
+    queueUi?.unmount();
+    queueUi = null;
     if (urlWatchTimer !== null) {
       clearInterval(urlWatchTimer);
       urlWatchTimer = null;
@@ -92,8 +114,20 @@ declare global {
       onDocumentClick = null;
     }
     if (onDocumentKeyDown) {
-      document.removeEventListener("keydown", onDocumentKeyDown, true);
+      window.removeEventListener("keydown", onDocumentKeyDown, true);
       onDocumentKeyDown = null;
+    }
+    if (onDocumentInput) {
+      document.removeEventListener("input", onDocumentInput, true);
+      onDocumentInput = null;
+    }
+    if (onVisibilityChange) {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      onVisibilityChange = null;
+    }
+    if (onWindowFocus) {
+      window.removeEventListener("focus", onWindowFocus);
+      onWindowFocus = null;
     }
     if (onWindowBeforeUnload) {
       window.removeEventListener("beforeunload", onWindowBeforeUnload);
@@ -179,19 +213,28 @@ declare global {
 
     if (currentHref !== lastObservedHref) {
       const chatChanged = currentChatId !== lastObservedChatId;
+      const routeChanged = parsed.route !== lastObservedRoute;
       lastObservedHref = currentHref;
       lastObservedChatId = currentChatId;
+      lastObservedRoute = parsed.route;
       lastObservedTitle = currentTitle;
 
       if (chatChanged) {
         fsm.handleChatSwitch(currentChatId ?? "pending");
       }
       devmodeUi?.update(fsm.getSnapshot());
+      if (chatChanged || routeChanged) {
+        syncQueueFromBackground();
+      } else {
+        syncQueueUiPageState();
+      }
       if (parsed.isGemini && isGeminiChatRoute(parsed.route) && currentChatId) {
         emitSessionObserved("switched");
       }
       return;
     }
+
+    syncQueueUiPageState();
 
     if (currentTitle && currentTitle !== lastObservedTitle) {
       lastObservedTitle = currentTitle;
@@ -204,6 +247,7 @@ declare global {
   const fsm = new TurnFsmController(
     (snapshot, previousState) => {
       devmodeUi?.update(snapshot);
+      syncQueueUiPageState();
       void safeSendRuntimeMessage(
         {
           type: "castor:turnStateChanged",
@@ -228,9 +272,173 @@ declare global {
     },
   );
 
+  function isPageBusyForQueue(): boolean {
+    return (
+      fsm.isBusy() ||
+      Boolean(queryProbe("stopButton", document, { visibleOnly: true }).element)
+    );
+  }
+
+  function syncQueueUiPageState(): void {
+    queueUi?.setPageState({
+      isBusy: isPageBusyForQueue(),
+      hasDraft: readCurrentEditorText().trim().length > 0,
+    });
+  }
+
+  function applyQueueUpdateIfMatches(
+    queue: QueueActionResponse["queue"],
+  ): void {
+    const currentChatId = parseGeminiUrl(window.location.href).chatId;
+    if (doesQueueUpdateMatchPage(queue.chatKey, currentChatId)) {
+      queueUi?.setQueue(queue);
+    }
+  }
+
+  async function enqueuePromptText(rawText: string): Promise<void> {
+    const text = rawText.trim();
+    if (!text || enqueueInFlight) {
+      return;
+    }
+    enqueueInFlight = true;
+    try {
+      const chatId = parseGeminiUrl(window.location.href).chatId;
+      const res = await safeSendRuntimeMessage<QueueActionResponse>(
+        {
+          type: "castor:queueEnqueue",
+          ...(chatId ? { chatId } : {}),
+          text,
+        },
+        shutdownIsolatedRuntime,
+      );
+      if (res?.ok) {
+        clearCurrentEditor();
+        if (res.queue) {
+          applyQueueUpdateIfMatches(res.queue);
+        }
+        syncQueueUiPageState();
+      }
+    } finally {
+      enqueueInFlight = false;
+    }
+  }
+
+  async function sendQueueAction(message: ContentToBgMessage): Promise<void> {
+    const res = await safeSendRuntimeMessage<QueueActionResponse>(
+      message,
+      shutdownIsolatedRuntime,
+    );
+    if (res?.queue) {
+      applyQueueUpdateIfMatches(res.queue);
+    }
+    syncQueueUiPageState();
+  }
+
+  async function refillQueueItemToInput(
+    itemId: string,
+    text: string,
+  ): Promise<void> {
+    const current = readCurrentEditorText();
+    const nextText =
+      current.trim().length > 0 ? `${current.trimEnd()}\n${text}` : text;
+    const restored = await restoreCurrentEditorText(nextText);
+    if (!restored) {
+      return;
+    }
+    const chatId = parseGeminiUrl(window.location.href).chatId;
+    await sendQueueAction({
+      type: "castor:queueRemove",
+      ...(chatId ? { chatId } : {}),
+      itemId,
+    });
+  }
+
+  function syncQueueFromBackground(): void {
+    const parsed = parseGeminiUrl(window.location.href);
+    if (!parsed.isGemini || !isGeminiChatRoute(parsed.route)) {
+      queueUi?.setQueue({
+        chatKey: "",
+        items: [],
+        paused: false,
+        updatedAt: Date.now(),
+      });
+      syncQueueUiPageState();
+      return;
+    }
+    void safeSendRuntimeMessage<QueueActionResponse>(
+      {
+        type: "castor:queueGet",
+        ...(parsed.chatId ? { chatId: parsed.chatId } : {}),
+      },
+      shutdownIsolatedRuntime,
+    ).then((res) => {
+      if (res?.ok && res.queue) {
+        applyQueueUpdateIfMatches(res.queue);
+      }
+      syncQueueUiPageState();
+    });
+  }
+
   devmodeUi = new CastorDevModeUi({
     getSnapshot: () => fsm.getSnapshot(),
     isBusy: () => fsm.isBusy(),
+  });
+
+  queueUi = new CastorQueueUi({
+    onEnqueueFromInput: () => {
+      void enqueuePromptText(readCurrentEditorText());
+    },
+    onRemove: (itemId) => {
+      const chatId = parseGeminiUrl(window.location.href).chatId;
+      void sendQueueAction({
+        type: "castor:queueRemove",
+        ...(chatId ? { chatId } : {}),
+        itemId,
+      });
+    },
+    onMove: (itemId, direction) => {
+      const chatId = parseGeminiUrl(window.location.href).chatId;
+      void sendQueueAction({
+        type: "castor:queueMove",
+        ...(chatId ? { chatId } : {}),
+        itemId,
+        direction,
+      });
+    },
+    onEdit: (itemId, text) => {
+      const chatId = parseGeminiUrl(window.location.href).chatId;
+      void sendQueueAction({
+        type: "castor:queueEdit",
+        ...(chatId ? { chatId } : {}),
+        itemId,
+        text,
+      });
+    },
+    onRefill: (itemId, text) => {
+      void refillQueueItemToInput(itemId, text);
+    },
+    onClear: () => {
+      const chatId = parseGeminiUrl(window.location.href).chatId;
+      void sendQueueAction({
+        type: "castor:queueClear",
+        ...(chatId ? { chatId } : {}),
+      });
+    },
+    onSetPaused: (paused) => {
+      const chatId = parseGeminiUrl(window.location.href).chatId;
+      void sendQueueAction({
+        type: "castor:queueSetPaused",
+        ...(chatId ? { chatId } : {}),
+        paused,
+      });
+    },
+    onDispatchNext: () => {
+      const chatId = parseGeminiUrl(window.location.href).chatId;
+      void sendQueueAction({
+        type: "castor:queueDispatchNext",
+        ...(chatId ? { chatId } : {}),
+      });
+    },
   });
 
   window.addEventListener(CASTOR_NETWORK_EVENT, (event: Event) => {
@@ -383,7 +591,25 @@ declare global {
   };
   window.addEventListener("click", onDocumentClick, true);
 
-  // Capture-phase Demote handoff for Gemini New Chat shortcut (Cmd/Ctrl+Shift+O) while busy.
+  function isEventInInputEditor(event: KeyboardEvent): boolean {
+    if (findProbeAncestor("inputEditor", event.target)) {
+      return true;
+    }
+    if (typeof event.composedPath === "function") {
+      for (const node of event.composedPath()) {
+        if (findProbeAncestor("inputEditor", node)) {
+          return true;
+        }
+      }
+    }
+    return Boolean(
+      typeof document !== "undefined" &&
+        document.activeElement &&
+        findProbeAncestor("inputEditor", document.activeElement),
+    );
+  }
+
+  // Capture-phase shortcuts: Demote handoff (Cmd/Ctrl+Shift+O) and Enter-to-queue while busy.
   onDocumentKeyDown = (event: KeyboardEvent): void => {
     if (typeof chrome === "undefined" || !chrome.runtime?.id) {
       shutdownIsolatedRuntime();
@@ -409,9 +635,50 @@ declare global {
         },
         shutdownIsolatedRuntime,
       );
+      return;
+    }
+
+    const editorText = readCurrentEditorText();
+    if (
+      shouldInterceptEnterToEnqueue({
+        key: event.key,
+        shiftKey: event.shiftKey,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        altKey: event.altKey,
+        isComposing: event.isComposing,
+        keyCode: event.keyCode,
+        isBusy: isPageBusyForQueue(),
+        isInInputEditor: isEventInInputEditor(event),
+        editorText,
+      })
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      if (!enqueueInFlight) {
+        void enqueuePromptText(editorText);
+      }
     }
   };
   window.addEventListener("keydown", onDocumentKeyDown, true);
+
+  onDocumentInput = (): void => {
+    syncQueueUiPageState();
+  };
+  document.addEventListener("input", onDocumentInput, true);
+
+  onVisibilityChange = (): void => {
+    if (document.visibilityState === "visible") {
+      syncQueueFromBackground();
+    }
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+
+  onWindowFocus = (): void => {
+    syncQueueFromBackground();
+  };
+  window.addEventListener("focus", onWindowFocus);
 
   let silentCloseArmed = false;
 
@@ -428,6 +695,8 @@ declare global {
 
   fsm.start();
   devmodeUi.mount();
+  queueUi.mount();
+  syncQueueFromBackground();
   emitSessionObserved("discovered");
   refreshKnownOpenChats();
 
@@ -477,6 +746,34 @@ declare global {
                 sendResponse(result);
               });
             return true;
+          }
+
+          case "castor:dispatchQueuedPrompt": {
+            if (isPageBusyForQueue()) {
+              const busyResponse: SendPromptContentResponse = {
+                ok: false,
+                busy: true,
+                error: "Page is currently busy",
+              };
+              sendResponse(busyResponse);
+              return false;
+            }
+            void fsm
+              .dispatchPromptWithAck(message.prompt, injectAndSendPrompt, {
+                preserveDraft: true,
+              })
+              .then((result) => {
+                const response: SendPromptContentResponse = result;
+                sendResponse(response);
+              });
+            return true;
+          }
+
+          case "castor:queueUpdated": {
+            applyQueueUpdateIfMatches(message.queue);
+            syncQueueUiPageState();
+            sendResponse({ ok: true });
+            return false;
           }
 
           case "castor:inspectTurn": {
@@ -549,18 +846,8 @@ declare global {
           }
 
           case "castor:getDraftStatus": {
-            const editor = queryProbe("inputEditor", document, {
-              visibleOnly: true,
-            }).element;
-            const rawText =
-              editor instanceof HTMLTextAreaElement ||
-              editor instanceof HTMLInputElement
-                ? editor.value
-                : editor instanceof HTMLElement
-                  ? editor.innerText || editor.textContent || ""
-                  : editor?.textContent || "";
             const response: DraftStatusContentResponse = {
-              draftLength: rawText.trim().length,
+              draftLength: readCurrentEditorText().trim().length,
               isBusy: fsm.isBusy(),
             };
             sendResponse(response);

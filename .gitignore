@@ -3,6 +3,7 @@ node_modules/
 *.tsbuildinfo
 .DS_Store
 .castor-chats.json
+.castor-queues.json
 .env
 .env.*
 *.log

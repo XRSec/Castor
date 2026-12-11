@@ -101,6 +101,7 @@ export interface GeminiTabPoolOptions {
   onSessionObserved?: SessionObservedHandler;
   onTabRemoved?: TabRemovedHandler;
   onOpenChatsChanged?: OpenChatsChangedHandler;
+  hasProtectedQueue?: (tabId: number, chatId?: string) => boolean;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   maxBackgroundTabs?: number;
@@ -258,6 +259,10 @@ export class GeminiTabPool {
   private readonly onSessionObserved?: SessionObservedHandler;
   private readonly onTabRemoved?: TabRemovedHandler;
   private readonly onOpenChatsChanged?: OpenChatsChangedHandler;
+  private readonly hasProtectedQueueFn?: (
+    tabId: number,
+    chatId?: string,
+  ) => boolean;
   private readonly now: () => number;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly defaultMaxBackgroundTabs: number;
@@ -280,6 +285,7 @@ export class GeminiTabPool {
       this.onSessionObserved = options.onSessionObserved;
       this.onTabRemoved = options.onTabRemoved;
       this.onOpenChatsChanged = options.onOpenChatsChanged;
+      this.hasProtectedQueueFn = options.hasProtectedQueue;
       this.now = options.now ?? (() => Date.now());
       this.sleepFn = options.sleep ?? defaultSleep;
       this.defaultMaxBackgroundTabs =
@@ -777,6 +783,12 @@ export class GeminiTabPool {
     if (!record.ephemeral) {
       return { closed: false, reason: `Tab ${tabId} is not ephemeral` };
     }
+    if (this.isQueueProtected(record)) {
+      return {
+        closed: false,
+        reason: `Tab ${tabId} has a protected message queue`,
+      };
+    }
 
     let isActive = Boolean(record.active);
     try {
@@ -864,6 +876,10 @@ export class GeminiTabPool {
     this.schedulePersist();
   }
 
+  private isQueueProtected(rec: TabRecord): boolean {
+    return Boolean(this.hasProtectedQueueFn?.(rec.tabId, rec.chatId));
+  }
+
   private getBackgroundPoolRecords(): TabRecord[] {
     const out: TabRecord[] = [];
     for (const rec of this.tabRecords.values()) {
@@ -878,7 +894,9 @@ export class GeminiTabPool {
     const candidates = this.getBackgroundPoolRecords()
       .filter(
         (rec) =>
-          rec.tabId !== excludeTabId && rec.state === TurnState.IDLE,
+          rec.tabId !== excludeTabId &&
+          rec.state === TurnState.IDLE &&
+          !this.isQueueProtected(rec),
       )
       .sort((a, b) => a.lastActiveAt - b.lastActiveAt || a.tabId - b.tabId);
     return candidates[0] ?? null;
@@ -896,7 +914,9 @@ export class GeminiTabPool {
     }
 
     const idleCandidates = bgTabs
-      .filter((rec) => rec.state === TurnState.IDLE)
+      .filter(
+        (rec) => rec.state === TurnState.IDLE && !this.isQueueProtected(rec),
+      )
       .sort((a, b) => a.lastActiveAt - b.lastActiveAt || a.tabId - b.tabId);
 
     const closed: number[] = [];
@@ -928,6 +948,7 @@ export class GeminiTabPool {
         rec.state === TurnState.IDLE &&
         !rec.active &&
         !rec.pinned &&
+        !this.isQueueProtected(rec) &&
         nowTs - rec.lastActiveAt > ttlMs
       ) {
         await this.closeTabSilently(rec.tabId);

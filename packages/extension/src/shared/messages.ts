@@ -55,9 +55,35 @@ export interface SidebarChatItem {
   isActive: boolean;
 }
 
+export type QueuedMessageStatus = "pending" | "dispatching";
+
+export interface QueuedMessageItem {
+  id: string;
+  text: string;
+  createdAt: number;
+  status: QueuedMessageStatus;
+  dispatchTabId?: number;
+  dispatchStartedAt?: number;
+}
+
+export interface ChatQueueSnapshot {
+  chatKey: string;
+  items: QueuedMessageItem[];
+  paused: boolean;
+  pauseReason?: string;
+  updatedAt: number;
+}
+
 export type BgToContentMessage =
   | { type: "castor:ping" }
   | { type: "castor:sendPrompt"; prompt: string }
+  | {
+      type: "castor:dispatchQueuedPrompt";
+      prompt: string;
+      itemId: string;
+      chatKey: string;
+    }
+  | { type: "castor:queueUpdated"; queue: ChatQueueSnapshot }
   | { type: "castor:inspectTurn"; includeMarkdown?: boolean }
   | { type: "castor:extractMarkdown"; messageIndex?: number }
   | { type: "castor:scrapeSidebar"; limit?: number }
@@ -108,10 +134,36 @@ export type ContentToBgMessage =
       currentUrl: string;
     }
   | { type: "castor:getOpenChats" }
-  | { type: "castor:sidebarActiveChats"; chats: SidebarChatItem[] };
+  | { type: "castor:sidebarActiveChats"; chats: SidebarChatItem[] }
+  | { type: "castor:queueGet"; chatId?: string }
+  | { type: "castor:queueEnqueue"; chatId?: string; text: string }
+  | { type: "castor:queueRemove"; chatId?: string; itemId: string }
+  | {
+      type: "castor:queueMove";
+      chatId?: string;
+      itemId: string;
+      direction: "up" | "down";
+    }
+  | { type: "castor:queueEdit"; chatId?: string; itemId: string; text: string }
+  | { type: "castor:queueClear"; chatId?: string }
+  | {
+      type: "castor:queueSetPaused";
+      chatId?: string;
+      paused: boolean;
+      pauseReason?: string;
+    }
+  | { type: "castor:queueDispatchNext"; chatId?: string };
 
 export interface SendPromptContentResponse {
   ok: boolean;
+  error?: string;
+  busy?: boolean;
+}
+
+export interface QueueActionResponse {
+  ok: boolean;
+  queue: ChatQueueSnapshot;
+  item?: QueuedMessageItem;
   error?: string;
 }
 

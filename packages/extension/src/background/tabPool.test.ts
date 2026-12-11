@@ -1350,6 +1350,66 @@ async function testDuplicateSameNameTabGroupConsolidation(): Promise<void> {
   }
 }
 
+async function testQueueProtectedTabsNeverEvictedOrClosed(): Promise<void> {
+  const env = installMockChrome();
+  let now = 100_000;
+  const protectedChats = new Set<string>(["chat_protected"]);
+  const protectedTabs = new Set<number>([2]);
+
+  const pool = new GeminiTabPool({
+    onChatIdAssigned: () => {},
+    hasProtectedQueue: (tabId, chatId) =>
+      protectedTabs.has(tabId) || Boolean(chatId && protectedChats.has(chatId)),
+    now: () => now,
+    maxBackgroundTabs: 1,
+    idleTtlMs: 1000,
+  });
+
+  env.seedTab({
+    id: 1,
+    windowId: 1,
+    url: "https://gemini.google.com/app/chat_protected",
+    active: false,
+  });
+  env.seedTab({
+    id: 2,
+    windowId: 1,
+    url: "https://gemini.google.com/app",
+    active: false,
+  });
+  env.seedTab({
+    id: 3,
+    windowId: 1,
+    url: "https://gemini.google.com/app/chat_unprotected",
+    active: false,
+  });
+  await pool.init();
+  await pool.syncExistingTabs();
+
+  pool.setTabEphemeral(1, true);
+  pool.setTabEphemeral(2, true);
+
+  // 1. releaseEphemeralTab must refuse queue-protected tabs
+  const rel1 = await pool.releaseEphemeralTab(1);
+  assertTrue(!rel1.closed, "releaseEphemeralTab skips chat-queue-protected tab");
+  const rel2 = await pool.releaseEphemeralTab(2);
+  assertTrue(!rel2.closed, "releaseEphemeralTab skips tab-queue-protected tab");
+
+  // 2. enforcePoolCapacity skips protected tabs 1 & 2 (older) and evicts unprotected tab 3
+  const evicted = await pool.enforcePoolCapacity(1);
+  assertEqual(evicted.length, 1, "enforcePoolCapacity evicts only unprotected tab");
+  assertEqual(evicted[0], 3, "evicted tab 3");
+  assertTrue(env.tabs.has(1), "protected tab 1 remains open");
+  assertTrue(env.tabs.has(2), "protected tab 2 remains open");
+
+  // 3. runIdleTtlGc skips protected tabs even after TTL expires
+  now += 50_000;
+  const gcClosed = await pool.runIdleTtlGc(now, 1000);
+  assertEqual(gcClosed.length, 0, "runIdleTtlGc skips all queue-protected tabs");
+  assertTrue(env.tabs.has(1), "protected tab 1 survives TTL GC");
+  assertTrue(env.tabs.has(2), "protected tab 2 survives TTL GC");
+}
+
 async function run(): Promise<void> {
   await testFullTakeoverAndSessionPersistence();
   await testBusyDemoteAndIdlePromote();
@@ -1359,7 +1419,8 @@ async function run(): Promise<void> {
   await testEphemeralRelease();
   await testMidTurnAutoRespawn();
   await testDuplicateSameNameTabGroupConsolidation();
-  console.log("tabPool.test.ts: all 8 test suites passed");
+  await testQueueProtectedTabsNeverEvictedOrClosed();
+  console.log("tabPool.test.ts: all 9 test suites passed");
 }
 
 run().catch((err) => {

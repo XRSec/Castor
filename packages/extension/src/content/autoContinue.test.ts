@@ -74,6 +74,34 @@ function run(): void {
       "回复“继续”\n（进度 2/5）",
       "Should match prompt followed by short parenthetical status line",
     ],
+    [
+      "第一阶段已完成。\n请回复“继续”让我继续执行。\n当前进度：剩余 3 个子模块待更新与校验，预计下一轮完成。\n提示：如暂不执行，可先关闭页面。\n\n---\n\n（注意：当前仅完成了静态检查，尚未运行回归测试）",
+      "Should match prompt within last 5 meaningful lines despite trailing long notes and dividers",
+    ],
+    [
+      "回“继续”\n备注1：已同步 schema\n备注2：待补齐单测\n备注3：等待下一步指令\n---",
+      "Should match bare verb 回“继续” at 4th meaningful line from bottom",
+    ],
+    ["回“继续”", "Should match bare verb 回“继续”"],
+    ["发“继续”", "Should match bare verb 发“继续”"],
+    ["直接发“继续”", "Should match bare verb 直接发“继续”"],
+    ["打“继续”", "Should match bare verb 打“继续”"],
+    ["敲“继续”", "Should match bare verb 敲“继续”"],
+    ["回：继续", "Should match bare verb with colon 回：继续"],
+    ["回复“继续执行”", "Should match quoted extension 回复“继续执行”"],
+    ["回复“继续下一步”", "Should match quoted extension 回复“继续下一步”"],
+    ["回复「继续处理」", "Should match quoted extension 回复「继续处理」"],
+    ['reply "continue"', 'Should match English reply "continue"'],
+    ['send "continue"', 'Should match English send "continue"'],
+    ['type "continue"', 'Should match English type "continue"'],
+    ['reply with "continue"', 'Should match English reply with "continue"'],
+    ["Reply 'Continue'", "Should match mixed-case single-quoted Reply 'Continue'"],
+    ["Send `CONTINUE`", "Should match backticked uppercase Send `CONTINUE`"],
+    ["Type “continue”", "Should match curly-quoted Type “continue”"],
+    [
+      "Step 1 complete. Please reply continue to proceed.",
+      "Should match safe unquoted English reply continue to proceed",
+    ],
   ];
 
   for (const [text, label] of positivePrompts) {
@@ -98,6 +126,8 @@ function run(): void {
       "Should NOT match 如果用户回复继续讨论，我们就展开细节",
     ],
     ["请回复继续支持我们", "Should NOT match 请回复继续支持我们"],
+    ["打算继续分析", "Should NOT match 打算继续分析"],
+    ["触发继续执行", "Should NOT match 触发继续执行"],
     ["不要回复“继续”", "Should NOT match negated 不要回复“继续”"],
     ["无需回复继续", "Should NOT match negated 无需回复继续"],
     [
@@ -105,8 +135,17 @@ function run(): void {
       "Should NOT match negated 不用再发“继续”了，已经全部做完",
     ],
     ["不需要回复“继续”", "Should NOT match negated 不需要回复“继续”"],
+    ['don\'t reply "continue"', 'Should NOT match negated don\'t reply "continue"'],
+    ['Do not send "continue"', 'Should NOT match negated Do not send "continue"'],
     ["请回复“继续”或“取消”", "Should NOT match choice ending with 或“取消”"],
+    ['reply "continue" or "cancel"', 'Should NOT match English choice reply "continue" or "cancel"'],
+    ["reply continue or cancel", "Should NOT match unquoted English choice reply continue or cancel"],
+    ["Please reply continue reading", "Should NOT match prose reply continue reading"],
     ["继续？", "Should NOT match question 继续？"],
+    [
+      "历史说明：请回复“继续”\n第1行总结\n第2行总结\n第3行总结\n第4行总结\n第5行总结",
+      "Should NOT match prompt older than last 5 meaningful lines",
+    ],
   ];
 
   for (const [text, label] of negativeCases) {

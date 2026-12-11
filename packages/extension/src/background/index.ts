@@ -25,16 +25,20 @@ import {
 } from "@castor/shared";
 import type {
   BgToContentMessage,
+  ChatQueueSnapshot,
   ContentToBgMessage,
   DetachedTurnContext,
   DraftStatusContentResponse,
   ExtractMarkdownContentResponse,
   OpenChatsResponse,
+  QueueActionResponse,
   ScrapeChatsContentResponse,
   ScrapeSidebarTopResponse,
   SendPromptContentResponse,
 } from "../shared/messages.js";
 import { performTrustedClick } from "./debuggerClick.js";
+import { MessageQueueStore, resolveQueueChatKey } from "./messageQueue.js";
+import { QueueDrainCoordinator } from "./queueCoordinator.js";
 import { createExtensionReloadHandler } from "./reloadExtension.js";
 import {
   GeminiTabPool,
@@ -51,6 +55,30 @@ const tabTitleCache = new Map<number, string>();
 const reconcilingChatTargets = new Map<string, number | "opening">();
 const approvedToolsByChat = new Map<string, AutoApprovedToolLog[]>();
 const sidebarSenseCooldown = new Map<string, number>();
+const mcpSendInFlightTabs = new Set<number>();
+const mcpSendInFlightChats = new Set<string>();
+const wsClient = new DaemonWsClient({
+  onRpcRequest: handleDaemonRpcRequest,
+  onConnected: () => {
+    void tabPool.syncExistingTabs().then(() => {
+      wsClient.sendEvent("extension_status", {
+        connected: true,
+        version: EXTENSION_VERSION,
+        activeTabCount: tabPool.getActiveTabCount(),
+      });
+    });
+    void messageQueue
+      .syncWithBackend()
+      .then((updatedQueues) => {
+        for (const q of updatedQueues) {
+          broadcastQueueUpdated(q);
+        }
+      })
+      .catch(() => {});
+  },
+});
+
+const messageQueue = new MessageQueueStore({ backend: wsClient });
 
 const previousSidebarTopSnapshot = new Map<
   string,
@@ -81,6 +109,50 @@ async function broadcastOpenChatsSync(openChatIds: string[]): Promise<void> {
       } satisfies BgToContentMessage)
       .catch(() => {});
   }
+}
+
+function broadcastQueueUpdated(
+  queue: ChatQueueSnapshot,
+  preferredTabId?: number,
+): void {
+  const targetTabIds = new Set<number>();
+  if (preferredTabId !== undefined) {
+    targetTabIds.add(preferredTabId);
+  }
+  if (queue.chatKey.startsWith("tab:")) {
+    const parsedTabId = Number(queue.chatKey.slice(4));
+    if (Number.isInteger(parsedTabId) && parsedTabId > 0) {
+      targetTabIds.add(parsedTabId);
+    }
+  } else {
+    const mappedTabId = tabPool.getTabIdForChat(queue.chatKey);
+    if (mappedTabId !== undefined) {
+      targetTabIds.add(mappedTabId);
+    }
+    for (const rec of tabPool.listTabRecords()) {
+      if (rec.chatId === queue.chatKey) {
+        targetTabIds.add(rec.tabId);
+      }
+    }
+  }
+  for (const targetTabId of targetTabIds) {
+    void chrome.tabs
+      .sendMessage(targetTabId, {
+        type: "castor:queueUpdated",
+        queue,
+      } satisfies BgToContentMessage)
+      .catch(() => {});
+  }
+}
+
+function isMcpBusy(tabId: number, chatId?: string): boolean {
+  if (mcpSendInFlightTabs.has(tabId)) {
+    return true;
+  }
+  if (chatId && !isPendingChatId(chatId) && mcpSendInFlightChats.has(chatId)) {
+    return true;
+  }
+  return false;
 }
 
 const respawnController = new MidTurnRespawnController({
@@ -139,7 +211,16 @@ const respawnController = new MidTurnRespawnController({
 });
 
 const tabPool = new GeminiTabPool({
+  hasProtectedQueue: (tabId, chatId) =>
+    messageQueue.hasProtectedQueue(tabId, chatId),
   onChatIdAssigned: (payload) => {
+    void messageQueue
+      .rekeyTabToChat(payload.tabId, payload.chatId)
+      .then((res) => {
+        if (res.migrated) {
+          broadcastQueueUpdated(res.queue, payload.tabId);
+        }
+      });
     const title =
       cleanGeminiTitle(payload.title) ?? tabTitleCache.get(payload.tabId);
     if (title) {
@@ -233,17 +314,17 @@ const tabPool = new GeminiTabPool({
   },
 });
 
-const wsClient = new DaemonWsClient({
-  onRpcRequest: handleDaemonRpcRequest,
-  onConnected: () => {
-    void tabPool.syncExistingTabs().then(() => {
-      wsClient.sendEvent("extension_status", {
-        connected: true,
-        version: EXTENSION_VERSION,
-        activeTabCount: tabPool.getActiveTabCount(),
-      });
-    });
-  },
+const queueCoordinator = new QueueDrainCoordinator({
+  queueStore: messageQueue,
+  getTabState: (tabId) => tabPool.getTabState(tabId),
+  setTabState: (tabId, state) => tabPool.setTabState(tabId, state),
+  getTabChatId: (tabId) => tabPool.getChatIdForTab(tabId),
+  hasTabDrifted: (tabId, chatId) =>
+    Boolean(chatId && hasTabDriftedFromChat(tabId, chatId, TurnState.IDLE)),
+  isMcpBusy,
+  sendDispatchPrompt: (tabId, message) =>
+    sendTabMessage<SendPromptContentResponse>(tabId, message),
+  broadcastQueueUpdated,
 });
 
 async function sendTabMessage<TResponse>(
@@ -332,11 +413,15 @@ async function handleSendPrompt(
     });
 
     void (async () => {
+      mcpSendInFlightChats.add(targetChatId);
+      let resolvedTabId: number | undefined;
       try {
         const resolved = await tabPool.resolveOrOpenTab({
           chatId: targetChatId,
           accountIndex: params.accountIndex,
         });
+        resolvedTabId = resolved.tabId;
+        mcpSendInFlightTabs.add(resolved.tabId);
         if (params.ephemeral) {
           tabPool.setTabEphemeral(resolved.tabId, true);
         }
@@ -374,6 +459,11 @@ async function handleSendPrompt(
             updatedAt: Date.now(),
           },
         });
+      } finally {
+        mcpSendInFlightChats.delete(targetChatId);
+        if (resolvedTabId !== undefined) {
+          mcpSendInFlightTabs.delete(resolvedTabId);
+        }
       }
     })();
 
@@ -384,64 +474,80 @@ async function handleSendPrompt(
     };
   }
 
-  const resolved = await tabPool.resolveOrOpenTab({
-    chatId: params.chatId,
-    newChat: params.newChat,
-    accountIndex: params.accountIndex,
-    tabId: params.tabId,
-  });
-
-  if (params.ephemeral) {
-    tabPool.setTabEphemeral(resolved.tabId, true);
+  const hasTrackableChatId = Boolean(params.chatId && !isPendingChatId(params.chatId));
+  if (hasTrackableChatId && params.chatId) {
+    mcpSendInFlightChats.add(params.chatId);
   }
-
-  // Reserve tab state immediately so concurrent RPCs cannot pick this tab before turnStateChanged arrives.
-  tabPool.setTabState(resolved.tabId, TurnState.DISPATCHING);
-
-  let resp: SendPromptContentResponse;
+  let resolvedTabId: number | undefined;
   try {
-    resp = await sendTabMessage<SendPromptContentResponse>(resolved.tabId, {
-      type: "castor:sendPrompt",
-      prompt: params.prompt,
+    const resolved = await tabPool.resolveOrOpenTab({
+      chatId: params.chatId,
+      newChat: params.newChat,
+      accountIndex: params.accountIndex,
+      tabId: params.tabId,
     });
-  } catch (err) {
-    if (tabPool.getTabState(resolved.tabId) === TurnState.DISPATCHING) {
-      tabPool.setTabState(resolved.tabId, TurnState.IDLE);
-    }
-    throw err;
-  }
+    resolvedTabId = resolved.tabId;
+    mcpSendInFlightTabs.add(resolved.tabId);
 
-  if (!resp?.ok) {
-    if (tabPool.getTabState(resolved.tabId) === TurnState.DISPATCHING) {
-      tabPool.setTabState(resolved.tabId, TurnState.IDLE);
+    if (params.ephemeral) {
+      tabPool.setTabEphemeral(resolved.tabId, true);
     }
-    throw new Error(resp?.error ?? "Failed to inject and send prompt");
-  }
 
-  // Re-read tab URL in case Gemini immediately updated the route.
-  let latestChatId = resolved.chatId;
-  let latestUrl = resolved.url;
-  try {
-    const tab = await chrome.tabs.get(resolved.tabId);
-    if (tab.url) {
-      const parsed = parseGeminiUrl(tab.url);
-      if (parsed.isGemini) {
-        latestUrl = parsed.canonicalUrl;
-        if (parsed.chatId) {
-          latestChatId = parsed.chatId;
+    // Reserve tab state immediately so concurrent RPCs cannot pick this tab before turnStateChanged arrives.
+    tabPool.setTabState(resolved.tabId, TurnState.DISPATCHING);
+
+    let resp: SendPromptContentResponse;
+    try {
+      resp = await sendTabMessage<SendPromptContentResponse>(resolved.tabId, {
+        type: "castor:sendPrompt",
+        prompt: params.prompt,
+      });
+    } catch (err) {
+      if (tabPool.getTabState(resolved.tabId) === TurnState.DISPATCHING) {
+        tabPool.setTabState(resolved.tabId, TurnState.IDLE);
+      }
+      throw err;
+    }
+
+    if (!resp?.ok) {
+      if (tabPool.getTabState(resolved.tabId) === TurnState.DISPATCHING) {
+        tabPool.setTabState(resolved.tabId, TurnState.IDLE);
+      }
+      throw new Error(resp?.error ?? "Failed to inject and send prompt");
+    }
+
+    // Re-read tab URL in case Gemini immediately updated the route.
+    let latestChatId = resolved.chatId;
+    let latestUrl = resolved.url;
+    try {
+      const tab = await chrome.tabs.get(resolved.tabId);
+      if (tab.url) {
+        const parsed = parseGeminiUrl(tab.url);
+        if (parsed.isGemini) {
+          latestUrl = parsed.canonicalUrl;
+          if (parsed.chatId) {
+            latestChatId = parsed.chatId;
+          }
         }
       }
+    } catch {
+      // Use resolved metadata if tab lookup fails.
     }
-  } catch {
-    // Use resolved metadata if tab lookup fails.
-  }
 
-  return {
-    chatId: latestChatId,
-    tabId: resolved.tabId,
-    url: latestUrl,
-    accepted: true,
-  };
+    return {
+      chatId: latestChatId,
+      tabId: resolved.tabId,
+      url: latestUrl,
+      accepted: true,
+    };
+  } finally {
+    if (resolvedTabId !== undefined) {
+      mcpSendInFlightTabs.delete(resolvedTabId);
+    }
+    if (hasTrackableChatId && params.chatId) {
+      mcpSendInFlightChats.delete(params.chatId);
+    }
+  }
 }
 
 async function handleInspectTurn(
@@ -475,7 +581,8 @@ async function handleInspectTurn(
         draftStatus &&
         draftStatus.draftLength === 0 &&
         !draftStatus.isBusy &&
-        tabPool.isTabIdle(resolved.tabId)
+        tabPool.isTabIdle(resolved.tabId) &&
+        !messageQueue.hasProtectedQueue(resolved.tabId, params.chatId)
       ) {
         await tabPool.reloadTabAndWaitReady(resolved.tabId);
       }
@@ -959,7 +1066,8 @@ async function runCrossDeviceSentinel(
           draftStatus &&
           draftStatus.draftLength === 0 &&
           !draftStatus.isBusy &&
-          tabPool.isTabIdle(openTabId)
+          tabPool.isTabIdle(openTabId) &&
+          !messageQueue.hasProtectedQueue(openTabId, item.chatId)
         ) {
           void tabPool.reloadTabAndWaitReady(openTabId).catch(() => {});
         }
@@ -1031,6 +1139,31 @@ async function handleDaemonRpcRequest(req: RpcRequest): Promise<unknown> {
     default:
       throw new Error(`Unsupported extension RPC method: ${req.method}`);
   }
+}
+
+async function resolveSenderQueueKey(
+  tabId: number | undefined,
+  hintChatId?: string,
+): Promise<{ chatKey: string; realChatId?: string }> {
+  let realChatId: string | undefined;
+  if (hintChatId && !isPendingChatId(hintChatId)) {
+    realChatId = hintChatId.trim();
+  } else if (tabId !== undefined) {
+    const tabChatId = tabPool.getChatIdForTab(tabId);
+    if (tabChatId && !isPendingChatId(tabChatId)) {
+      realChatId = tabChatId.trim();
+    }
+  }
+  if (tabId !== undefined && realChatId) {
+    const rekeyed = await messageQueue.rekeyTabToChat(tabId, realChatId);
+    if (rekeyed.migrated) {
+      broadcastQueueUpdated(rekeyed.queue, tabId);
+    }
+  }
+  return {
+    chatKey: resolveQueueChatKey(tabId, realChatId),
+    ...(realChatId ? { realChatId } : {}),
+  };
 }
 
 chrome.runtime.onMessage.addListener(
@@ -1111,6 +1244,28 @@ chrome.runtime.onMessage.addListener(
             ? { previousState: message.previousState }
             : {}),
         });
+        if (tabId !== undefined && !tabDrifted) {
+          if (!isPendingChatId(resolvedChatId)) {
+            void messageQueue
+              .rekeyTabToChat(tabId, resolvedChatId)
+              .then((res) => {
+                if (res.migrated) {
+                  broadcastQueueUpdated(res.queue, tabId);
+                }
+              });
+          }
+          void queueCoordinator.onTurnStateChanged({
+            tabId,
+            chatId: resolvedChatId,
+            state: message.snapshot.state,
+            ...(message.previousState !== undefined
+              ? { previousState: message.previousState }
+              : {}),
+            ...(message.snapshot.error !== undefined
+              ? { error: message.snapshot.error }
+              : {}),
+          });
+        }
         sendResponse({ ok: true });
         return false;
       }
@@ -1140,6 +1295,15 @@ chrome.runtime.onMessage.addListener(
             ? normalizeChatId(message.snapshot.chatId, tabId)
             : message.snapshot.chatId;
         if (tabId !== undefined && !isPendingChatId(resolvedChatId)) {
+          if (!tabDrifted) {
+            void messageQueue
+              .rekeyTabToChat(tabId, resolvedChatId)
+              .then((res) => {
+                if (res.migrated) {
+                  broadcastQueueUpdated(res.queue, tabId);
+                }
+              });
+          }
           wsClient.sendEvent("session_observed", {
             chatId: resolvedChatId,
             tabId,
@@ -1280,6 +1444,196 @@ chrome.runtime.onMessage.addListener(
         return false;
       }
 
+      case "castor:queueGet": {
+        void resolveSenderQueueKey(tabId, message.chatId)
+          .then(async ({ chatKey }) => {
+            const queue = await messageQueue.getQueue(chatKey);
+            sendResponse({ ok: true, queue } satisfies QueueActionResponse);
+          })
+          .catch((err) => {
+            sendResponse({
+              ok: false,
+              queue: { chatKey: "", items: [], paused: false, updatedAt: Date.now() },
+              error: err instanceof Error ? err.message : String(err),
+            } satisfies QueueActionResponse);
+          });
+        return true;
+      }
+
+      case "castor:queueEnqueue": {
+        void resolveSenderQueueKey(tabId, message.chatId)
+          .then(async ({ chatKey }) => {
+            const { queue, item } = await messageQueue.enqueue(
+              chatKey,
+              message.text,
+            );
+            broadcastQueueUpdated(queue, tabId);
+            sendResponse({ ok: true, queue, item } satisfies QueueActionResponse);
+          })
+          .catch((err) => {
+            sendResponse({
+              ok: false,
+              queue: { chatKey: "", items: [], paused: false, updatedAt: Date.now() },
+              error: err instanceof Error ? err.message : String(err),
+            } satisfies QueueActionResponse);
+          });
+        return true;
+      }
+
+      case "castor:queueRemove": {
+        void resolveSenderQueueKey(tabId, message.chatId)
+          .then(async ({ chatKey }) => {
+            const res = await messageQueue.remove(chatKey, message.itemId);
+            if (res.removed) {
+              broadcastQueueUpdated(res.queue, tabId);
+            }
+            sendResponse({
+              ok: res.removed,
+              queue: res.queue,
+              ...(res.error ? { error: res.error } : {}),
+            } satisfies QueueActionResponse);
+          })
+          .catch((err) => {
+            sendResponse({
+              ok: false,
+              queue: { chatKey: "", items: [], paused: false, updatedAt: Date.now() },
+              error: err instanceof Error ? err.message : String(err),
+            } satisfies QueueActionResponse);
+          });
+        return true;
+      }
+
+      case "castor:queueMove": {
+        void resolveSenderQueueKey(tabId, message.chatId)
+          .then(async ({ chatKey }) => {
+            const res = await messageQueue.move(
+              chatKey,
+              message.itemId,
+              message.direction,
+            );
+            if (res.moved) {
+              broadcastQueueUpdated(res.queue, tabId);
+            }
+            sendResponse({
+              ok: res.moved,
+              queue: res.queue,
+              ...(res.error ? { error: res.error } : {}),
+            } satisfies QueueActionResponse);
+          })
+          .catch((err) => {
+            sendResponse({
+              ok: false,
+              queue: { chatKey: "", items: [], paused: false, updatedAt: Date.now() },
+              error: err instanceof Error ? err.message : String(err),
+            } satisfies QueueActionResponse);
+          });
+        return true;
+      }
+
+      case "castor:queueEdit": {
+        void resolveSenderQueueKey(tabId, message.chatId)
+          .then(async ({ chatKey }) => {
+            const res = await messageQueue.edit(
+              chatKey,
+              message.itemId,
+              message.text,
+            );
+            if (res.edited) {
+              broadcastQueueUpdated(res.queue, tabId);
+            }
+            sendResponse({
+              ok: res.edited,
+              queue: res.queue,
+              ...(res.item ? { item: res.item } : {}),
+              ...(res.error ? { error: res.error } : {}),
+            } satisfies QueueActionResponse);
+          })
+          .catch((err) => {
+            sendResponse({
+              ok: false,
+              queue: { chatKey: "", items: [], paused: false, updatedAt: Date.now() },
+              error: err instanceof Error ? err.message : String(err),
+            } satisfies QueueActionResponse);
+          });
+        return true;
+      }
+
+      case "castor:queueClear": {
+        void resolveSenderQueueKey(tabId, message.chatId)
+          .then(async ({ chatKey }) => {
+            const res = await messageQueue.clear(chatKey);
+            if (res.clearedCount > 0) {
+              broadcastQueueUpdated(res.queue, tabId);
+            }
+            sendResponse({
+              ok: true,
+              queue: res.queue,
+            } satisfies QueueActionResponse);
+          })
+          .catch((err) => {
+            sendResponse({
+              ok: false,
+              queue: { chatKey: "", items: [], paused: false, updatedAt: Date.now() },
+              error: err instanceof Error ? err.message : String(err),
+            } satisfies QueueActionResponse);
+          });
+        return true;
+      }
+
+      case "castor:queueSetPaused": {
+        void resolveSenderQueueKey(tabId, message.chatId)
+          .then(async ({ chatKey, realChatId }) => {
+            const queue = await messageQueue.setPaused(
+              chatKey,
+              message.paused,
+              message.pauseReason,
+            );
+            broadcastQueueUpdated(queue, tabId);
+            if (
+              !message.paused &&
+              tabId !== undefined &&
+              tabPool.getTabState(tabId) === TurnState.IDLE &&
+              !isMcpBusy(tabId, realChatId)
+            ) {
+              void queueCoordinator.dispatchNextNow(tabId, realChatId);
+            }
+            sendResponse({ ok: true, queue } satisfies QueueActionResponse);
+          })
+          .catch((err) => {
+            sendResponse({
+              ok: false,
+              queue: { chatKey: "", items: [], paused: false, updatedAt: Date.now() },
+              error: err instanceof Error ? err.message : String(err),
+            } satisfies QueueActionResponse);
+          });
+        return true;
+      }
+
+      case "castor:queueDispatchNext": {
+        if (tabId === undefined) {
+          sendResponse({
+            ok: false,
+            queue: { chatKey: "", items: [], paused: false, updatedAt: Date.now() },
+            error: "Missing sender tabId",
+          } satisfies QueueActionResponse);
+          return false;
+        }
+        void resolveSenderQueueKey(tabId, message.chatId)
+          .then(async ({ chatKey, realChatId }) => {
+            await queueCoordinator.dispatchNextNow(tabId, realChatId);
+            const queue = await messageQueue.getQueue(chatKey);
+            sendResponse({ ok: true, queue } satisfies QueueActionResponse);
+          })
+          .catch((err) => {
+            sendResponse({
+              ok: false,
+              queue: { chatKey: "", items: [], paused: false, updatedAt: Date.now() },
+              error: err instanceof Error ? err.message : String(err),
+            } satisfies QueueActionResponse);
+          });
+        return true;
+      }
+
       default:
         return false;
     }
@@ -1327,14 +1681,17 @@ chrome.runtime.onInstalled.addListener(() => {
   wsClient.ensureConnected();
   setupTabGcAndSentinel();
   void tabPool.init();
+  void messageQueue.init();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   wsClient.ensureConnected();
   setupTabGcAndSentinel();
   void tabPool.init();
+  void messageQueue.init();
 });
 
 setupTabGcAndSentinel();
 void tabPool.init();
+void messageQueue.init();
 wsClient.start();

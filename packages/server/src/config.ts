@@ -8,6 +8,7 @@ export interface CastorServerConfig {
   wsPort: number;
   policyPath: string;
   historyPath: string;
+  queuePath: string;
   defaultAccountIndex?: number;
   httpEnabled: boolean;
   httpPort: number;
@@ -52,6 +53,7 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
   let cliPort: number | undefined;
   let cliPolicy: string | undefined;
   let cliHistory: string | undefined;
+  let cliQueue: string | undefined;
   let cliAccount: number | undefined;
   let cliHttp = false;
   let cliHttpPort: number | undefined;
@@ -66,6 +68,8 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
       cliPolicy = path.resolve(argv[++i]!);
     } else if (arg === "--history" && argv[i + 1]) {
       cliHistory = path.resolve(argv[++i]!);
+    } else if (arg === "--queue-path" && argv[i + 1]) {
+      cliQueue = path.resolve(argv[++i]!);
     } else if (arg === "--account" && argv[i + 1]) {
       cliAccount = parseOptionalInt(argv[++i]);
     } else if (arg === "--http") {
@@ -84,6 +88,9 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
     : undefined;
   const envHistory = process.env.CASTOR_HISTORY_PATH
     ? path.resolve(process.env.CASTOR_HISTORY_PATH)
+    : undefined;
+  const envQueue = process.env.CASTOR_QUEUE_PATH
+    ? path.resolve(process.env.CASTOR_QUEUE_PATH)
     : undefined;
 
   const wsHost =
@@ -107,6 +114,12 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
     envHistory ??
     path.resolve(path.dirname(policyPath), ".castor-chats.json");
 
+  const queuePath =
+    options.overrides?.queuePath ??
+    cliQueue ??
+    envQueue ??
+    path.resolve(path.dirname(policyPath), ".castor-queues.json");
+
   const defaultAccountIndex =
     options.overrides?.defaultAccountIndex ?? cliAccount ?? envAccount;
 
@@ -125,6 +138,7 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
     wsPort,
     policyPath,
     historyPath,
+    queuePath,
     ...(defaultAccountIndex !== undefined && defaultAccountIndex >= 0
       ? { defaultAccountIndex }
       : {}),
