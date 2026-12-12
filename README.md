@@ -14,15 +14,16 @@ Castor 通过 **Chrome MV3 扩展** 与 **本地 Node Daemon**，将已登录的
 |   Claude Code / Cursor / Claude Desktop / Codex CLI / HTTP Client |
 +-----------------+-------------------------------+-----------------+
                   | stdio                         | HTTP/SSE (:18961)
-                  v                               | /mcp, /sse, /health
+                  v                               | /mcp, /sse, /v1/*, /health
          (Proxy 客户端或 Leader)                   |
                   | ws://127.0.0.1:18960          |
                   v                               v
 +-------------------------------------------------------------------+
 | @castor/server (Leader Daemon, ws://127.0.0.1:18960)              |
 |  - 暴露 MCP Tools: castor_chat / castor_inspect / castor_find_chats |
+|  - 本地 OpenAI Chat 兼容层 (:18961): /v1/models, /v1/chat/completions|
 |  - 策略引擎: policy.json (mtime 热重载) -> allow / ask / deny      |
-|  - 持久化存储: .castor-chats.json / .castor-queues.json (路径锚定)  |
+|  - 持久化: .castor-chats.json / .castor-queues.json / .castor-snapshots.json|
 +---------------------------------+---------------------------------+
                                   | WebSocket (127.0.0.1:18960)
                                   v
@@ -118,16 +119,16 @@ pnpm castor:cli chat "Hello Gemini" --timeout 90
 - **常驻 HTTP/SSE 模式（日常推荐）**：先执行 `pnpm start:http`，在客户端配置 `http://127.0.0.1:18961/mcp`（或旧版 SSE `http://127.0.0.1:18961/sse`）。适合 Claude Code、Cursor 等多客户端同时接入，扩展连接常驻不断开，可用 `curl -s http://127.0.0.1:18961/health` 随时探活。
 - **按需 stdio 模式**：在客户端直接配置命令 `node /path/to/Castor/packages/server/dist/index.js`。无需提前在终端常驻后台进程，由客户端随启随关，适合单客户端轻量使用或仅支持 stdio 的客户端（如 Claude Desktop）。
 
-### 2. Leader / Proxy（`18960`）多路复用
+### 2. Leader / Proxy（`18960`）多路复用与自愈重连
 
 - 无论通过 `pnpm start:http`、`pnpm start` 还是客户端 stdio 拉起，**首个进程**会作为 **Leader Daemon** 绑定 `ws://127.0.0.1:18960`（`LocalDaemonBridge`），独占持有来自 Chrome 扩展的 WebSocket 连接。
-- 后续启动的其他 MCP 客户端或 `castor:cli` 遇到 `18960` 端口已占用（`EADDRINUSE`）时，会自动降级为 **Proxy 模式**（`WsProxyBridge`）连入 `127.0.0.1:18960`，透明复用同一浏览器扩展会话，无需人工切换配置。
+- 后续启动的其他 MCP 客户端或 `castor:cli` 遇到 `18960` 端口已占用（`EADDRINUSE`）时，会自动降级为 **Proxy 模式**（`WsProxyBridge`）连入 `127.0.0.1:18960`。`WsProxyBridge` 内置指数退避+抖动重连，且 `ResilientCastorBridge` 支持在原 Leader 退出后自动重选接管，避免多客户端链路雪崩断开。
 
-### 3. 唯一 `.castor-chats.json` 与 `.castor-queues.json` 落盘锚定
+### 3. 唯一 `.castor-chats.json`、`.castor-queues.json` 与 `.castor-snapshots.json` 落盘锚定
 
-`@castor/server` 默认通过模块自身路径（`import.meta.url`）将 `policy.json` 解析到仓库根目录 `<repo_root>/policy.json`（与调用进程的工作目录 `cwd` 无关），并将会话索引 `.castor-chats.json` 与消息队列 `.castor-queues.json` 锚定在 `policy.json` 同级目录（除非显式传入 `--history` / `CASTOR_HISTORY_PATH` 或 `--queue-path` / `CASTOR_QUEUE_PATH`）。
+`@castor/server` 默认通过模块自身路径（`import.meta.url`）将 `policy.json` 解析到仓库根目录 `<repo_root>/policy.json`（与调用进程的工作目录 `cwd` 无关），并将会话索引 `.castor-chats.json`、消息队列 `.castor-queues.json` 与终态快照 `.castor-snapshots.json`（最多 50 条、单条 200KB 截断，支持服务重启恢复与 `cache_invalidated` 失效同步）锚定在 `policy.json` 同级目录（除非显式传入 `--history` / `CASTOR_HISTORY_PATH`、`--queue-path` / `CASTOR_QUEUE_PATH` 或 `--snapshot-path` / `CASTOR_SNAPSHOT_PATH`）。
 
-因此，**在不同项目目录通过 stdio、HTTP/SSE 或 `castor:cli` 启动，读写的始终是同一份 `<repo_root>/.castor-chats.json` 与 `<repo_root>/.castor-queues.json`**，不会分裂产生两份数据。
+因此，**在不同项目目录通过 stdio、HTTP/SSE 或 `castor:cli` 启动，读写的始终是同一份 `<repo_root>/.castor-chats.json`、`.castor-queues.json` 与 `.castor-snapshots.json`**，不会分裂产生两份数据。
 
 ---
 
@@ -149,6 +150,16 @@ pnpm castor:cli chat "Hello Gemini" --timeout 90
 
 > 仅支持旧版 SSE 的客户端请将 URL 设为 `http://127.0.0.1:18961/sse`；健康检查端点为 `http://127.0.0.1:18961/health`。
 
+**本地 OpenAI Chat 兼容端点（挂载于同一 `:18961` 服务，零 Cookie 逆向 / 零第三方依赖）**：
+
+```bash
+curl -s http://127.0.0.1:18961/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gemini-thinking","messages":[{"role":"user","content":"Summarize this architecture"}],"stream":false}'
+```
+
+- 支持 `GET /v1/models`（返回 `castor-gemini`、`gemini-fast`、`gemini-thinking`、`gemini-pro`）与 `POST /v1/chat/completions`（支持 `stream: true/false` SSE 流式与标准 JSON）；可选 `CASTOR_OPENAI_API_KEY`（或 `--openai-api-key`）开启 Bearer 鉴权；通过响应/请求头 `X-Castor-Chat-Id` 续接多轮会话（详见 [docs/MCP_GUIDE.md](docs/MCP_GUIDE.md)）。
+
 **stdio 模式（按需拉起）**：
 
 ```json
@@ -168,17 +179,21 @@ pnpm castor:cli chat "Hello Gemini" --timeout 90
 
 | Tool 名称 | 用途 | 关键参数 |
 |---|---|---|
-| `castor_chat` | 发送 Prompt（新建或续接会话），自动执行只读策略并等待或异步派发 | `prompt`, `chat_id?`, `account_index?`, `wait_timeout_sec?`（默认 `90`）, `wait_for_completion?`（默认 `true`）, `ephemeral?`（默认 `false`） |
+| `castor_chat` | 发送 Prompt（新建或续接会话），支持原生附件、代码切片去重、模型切换与异步派发 | `prompt`, `chat_id?`, `attachments?`, `inline_files?`, `model?`, `account_index?`, `wait_timeout_sec?`（默认 `90`，思考/Pro/深度研究模型自适应 `180`）, `wait_for_completion?`（默认 `true`）, `ephemeral?`（默认 `false`） |
 | `castor_inspect` | 查询、缓存读取或阻塞等待指定会话进入终态，返回状态与 Markdown | `chat_id`, `wait_until_idle_sec?`（默认 `0`）, `force_refresh?`（默认 `false`） |
 | `castor_find_chats` | 在已打开标签页、本地缓存与云端历史中检索会话并获取 `chat_id` 与状态提示 | `query?`, `account_index?`, `limit?`（默认 `20`）, `sync_cloud?`（默认 `true`） |
 
 核心参数与返回状态说明：
 - **冷启动快速异步派发 & 阅后即焚（`castor_chat`）**：设 `wait_for_completion: false` 时可在扩展接受 Prompt 后立即返回 `status: "dispatched"`；设 `ephemeral: true`（默认 `false`）会在提取完 Markdown 后自动关闭后台标签页，适合一次性查询。
-- **离线缓存秒回 & 强制刷新（`castor_inspect`）**：标签页已关闭时，默认 `force_refresh: false` 直接秒回本地缓存；若需读取用户刚在移动端/网页端更新的轮次，传入 `force_refresh: true` 重新加载或重开标签页拉取最新云端内容。
+- **原生附件、代码切片去重与模型感知切换（`castor_chat`）**：
+  - `attachments?: string[]`：最多 5 个本地文件（单文件 10MB、总计 20MB），经 `realpath` 校验并拦截 `.env`/`.ssh`/`.aws`/`.kube`/密钥/可执行文件（可选 `--attachment-root` / `CASTOR_ATTACHMENT_ROOTS` 限定根目录），通过 `fileInput` / `DataTransfer` 原生注入。
+  - `inline_files?: Array<{ path, start_line?, end_line?, label? }>`：最多 10 个文件（单片 128KB、总计 256KB），支持 1-based 闭区间行切片与按 `chat_id` 的 SHA-256 去重（未变更切片自动省略为轻量存根，支持 `pending -> real chatId` 迁移）。
+  - `model?: string`：通过 `bard-mode-switcher` 检测并切换模型（如 `Fast`/`Flash`、`Thinking`、`Pro`），返回 `active_model`、`model_switched`、`attached_files`、`inline_files`；当 `Thinking` / `Pro` / `Deep Research` 模型未显式指定 `wait_timeout_sec` 时自适应默认 `180s`。
+- **离线缓存秒回 & 强制刷新（`castor_inspect`）**：标签页已关闭时，默认 `force_refresh: false` 直接秒回本地缓存（含 `.castor-snapshots.json` 重启恢复）；若需读取用户刚在移动端/网页端更新的轮次，传入 `force_refresh: true` 重新加载或重开标签页拉取最新云端内容。
 - **状态提示（`castor_find_chats`）**：`sync_cloud` 默认 `true`（合并云端侧边栏检索），每条会话附带状态提示（`TurnState` 实时态 / `closed_cached` 本地缓存 / `cloud_only` 仅云端）。
 
 `castor_chat` / `castor_inspect` 返回的 `status` 包含 5 种状态：
-- `completed`：本轮结束（含最多 5 轮的自动 `"继续"`），优先取 `markdown`，缺失时回退 `preview_text`。
+- `completed`：本轮结束（含最多 5 轮的自动 `"继续"`），优先取 `markdown`（剪贴板提取缺失时经零依赖 `domToMarkdown` 无损回退 `dom_markdown`），仍缺失时回退 `preview_text`。
 - `dispatched`：已异步派发（`wait_for_completion: false`），后续仅在需要回收结果时再调用 `castor_inspect`。
 - `timeout`：仍在生成或执行工具；**严禁重发 `castor_chat`**，请改用 `castor_inspect(chat_id, wait_until_idle_sec=45)` 接力等待。
 - `needs_human_approval`：命中 `ask` / `deny` 规则等待人工操作；**严禁重发 `castor_chat`**，引导用户在 `url` 页面点击确认后调用 `castor_inspect` 回收结果。
@@ -190,10 +205,12 @@ pnpm castor:cli chat "Hello Gemini" --timeout 90
   - **全量接管与持久化**：同时接管人工打开与 MCP 调度的 Gemini 标签页，状态持久化至 `chrome.storage.session`，抵御 MV3 Service Worker 休眠。
   - **零丢包切换（Busy Demote / Idle Promote）**：运行中的标签页忙碌时降级保留而不打断生成，空闲标签页按需提升复用；配合全局单 `chatId` 胜者选举（Survivor-Election）去重，确保 1-Chat-1-Tab 隔离。
   - **后台池容量、队列保护与自动恢复**：后台标签池默认 5 个标签页 LRU 上限（支持忙碌期弹性超载），由 5 分钟 TTL 定时 GC（`chrome.alarms`）回收长期空闲页，并自动豁免存在待发消息队列的标签页免遭回收或自动重载；轮次进行中若标签页意外关闭，支持每轮一次自动重生（Auto-Respawn）。
-- **Gemini Web 持久化消息队列（Message Queue）**：
+- **Gemini Web 持久化消息队列与智能贴底自动滚动（Message Queue & Smart Auto-Scroll）**：
   - **后端权威落盘 + 离线热缓存**：队列状态由 `@castor/server` 持久化至 `.castor-queues.json`（同步写入扩展 `chrome.storage.local` 离线热缓存，WS 重连自动合并），支持 F5 刷新与标签页切换秒恢复。
-  - **自然停靠交互与草稿保护**：生成忙碌期间在 Gemini 输入框上方自动停靠 Shadow DOM 队列条（自适应浅/深色主题），支持 `Enter` 或 `+ 加入队列` 一键入队、编辑、上移/下移、回填输入框、暂停/继续与清空；当前回复结束后静默自动派发下一条并保留输入框未发送草稿，且**自动 `"继续"` 严格优先于队列发送**。
-- **后台无焦点注入与自动 `"继续"` 加固**：
+  - **自然停靠交互、队列滚动与草稿保护**：生成忙碌期间在 Gemini 输入框上方自动停靠 Shadow DOM 队列条（自适应浅/深色主题），支持 `Enter` 或 `+ 加入队列` 一键入队、编辑、上移/下移、回填输入框、暂停/继续与清空；新增队列项时列表自动滚底，浏览历史条目时保留当前 `scrollTop`；当前回复结束后静默自动派发下一条并保留输入框未发送草稿，且**自动 `"继续"` 严格优先于队列发送**。
+  - **Gemini 聊天窗口智能贴底滚动（`autoScroll.ts`）**：派发/流式期间通过 3 级滚动容器回退自动贴底（含 `5.5s` 初始水合窗口）；用户向上滚动超过 `120px` 立即解锁让位，回到底部 `<=48px` 内或点击回底 FAB 时自动重武装。
+- **流端点兼容、后台无焦点注入与自动 `"继续"` 加固**：
+  - **流式端点兼容与无损提取**：`streamEndpoint.ts` 同时兼容传统 `StreamGenerate` 与新版 `processSession` / `:processSession` 端点（MAIN 世界只读旁路）；正文提取优先剪贴板拦截，失败时经零依赖 `domToMarkdown.ts`（`dom_markdown`）无损转换后回退 `preview_text`。
   - 后台/非激活标签页采用 `ClipboardEvent` paste + `InputEvent` 与 `MutationObserver` 发送按钮就绪监听，规避浏览器后台定时器节流与停止按钮竞态；正文提取自动排除 `<model-thoughts>` 思考容器并完整保留多段回复尾段。
   - 自动 `"继续"` 扫描回复末尾 5 行有效文本（支持裸动词、引号短扩展与英文变体），覆盖刷新对账恢复后的自动续接与瞬态派发重试。
 - **双源跨设备 / 未打开会话变化感知（SessionChangeWatcher）**：

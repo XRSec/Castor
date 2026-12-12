@@ -15,6 +15,7 @@ import {
   type TurnState as TurnStateType,
 } from "@castor/shared";
 import { z } from "zod";
+import { handleOpenAiCompatRequest } from "./openaiCompat.js";
 import type { CastorBridge } from "./rpcBridge.js";
 
 export type McpTurnStatus =
@@ -509,7 +510,12 @@ async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
 
 export async function startHttpMcpServer(
   bridge: CastorBridge,
-  options: { host: string; port: number; version?: string },
+  options: {
+    host: string;
+    port: number;
+    version?: string;
+    openaiApiKey?: string;
+  },
 ): Promise<HttpMcpServerHandle> {
   const version = options.version ?? "0.1.0";
   const streamableTransports = new Map<string, StreamableHTTPServerTransport>();
@@ -524,6 +530,16 @@ export async function startHttpMcpServer(
     if (reqUrl.pathname === "/health" && req.method === "GET") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (
+      await handleOpenAiCompatRequest(req, res, reqUrl, bridge, {
+        ...(options.openaiApiKey !== undefined
+          ? { apiKey: options.openaiApiKey }
+          : {}),
+      })
+    ) {
       return;
     }
 

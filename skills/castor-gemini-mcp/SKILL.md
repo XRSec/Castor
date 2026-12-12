@@ -32,13 +32,13 @@ Before dispatching prompts (or when diagnosing connection failures):
 | Tool | Parameters | Purpose |
 |---|---|---|
 | `castor_find_chats` | `query?: string`, `account_index?: number`, `limit?: number = 20`, `sync_cloud?: boolean = true` | Search open tabs, local cache, and Gemini cloud sidebar/history (`sync_cloud: false` for fast local-only lookup); returns `status` hints (`TurnState` for open tabs, `closed_cached`, or `cloud_only`) |
-| `castor_chat` | `prompt: string`, `chat_id?: string`, `account_index?: number`, `wait_timeout_sec?: number = 90`, `wait_for_completion?: boolean = true`, `ephemeral?: boolean = false` | Send a prompt to a new or existing chat; `wait_for_completion: false` returns `dispatched` immediately (fast async dispatch); `ephemeral: true` auto-closes the background tab right after markdown extraction |
-| `castor_inspect` | `chat_id: string`, `wait_until_idle_sec?: number = 0`, `force_refresh?: boolean = false` | Read current state, `markdown`, `preview_text`, and `pending_approval`; returns local cache instantly when tab is closed (`force_refresh: false`), or reloads/reopens the tab when `force_refresh: true` |
+| `castor_chat` | `prompt: string`, `chat_id?: string`, `attachments?: string[]`, `inline_files?: Array<{ path, start_line?, end_line?, label? }>`, `model?: string`, `account_index?: number`, `wait_timeout_sec?: number = 90 (180 for Thinking/Pro/Deep Research)`, `wait_for_completion?: boolean = true`, `ephemeral?: boolean = false` | Send a prompt (with optional native file attachments, SHA-256 deduplicated inline code slices, and `bard-mode-switcher` model selection); `wait_for_completion: false` returns `dispatched` immediately; `ephemeral: true` auto-closes the background tab after extraction |
+| `castor_inspect` | `chat_id: string`, `wait_until_idle_sec?: number = 0`, `force_refresh?: boolean = false` | Read current state, `markdown` (clipboard or `dom_markdown` fallback), `preview_text`, `active_model?`, and `pending_approval`; returns local cache (including `.castor-snapshots.json` across restarts) when closed (`force_refresh: false`), or reloads/reopens when `force_refresh: true` |
 
 All `castor_chat` and `castor_inspect` calls return:
 - `status`: `"completed" | "dispatched" | "needs_human_approval" | "timeout" | "error"`
-- `chat_id`, `url`, `title?`
-- `markdown?`, `preview_text`
+- `chat_id`, `url`, `title?`, `active_model?`, `model_switched?`, `attached_files?`, `inline_files?`
+- `markdown?` (clipboard extraction with zero-dependency `dom_markdown` fallback), `preview_text`
 - `pending_approval?`, `auto_approved_tools`
 - `dispatch_attempt?`, `reconciled_after_reload?`, `error?`
 
@@ -49,6 +49,10 @@ All `castor_chat` and `castor_inspect` calls return:
 2. **Choose dispatch options intentionally (`ephemeral`, `wait_for_completion`).**
    - For **one-off queries** that do not need follow-up turns, pass `ephemeral: true` to `castor_chat` so Castor auto-closes the background tab right after extracting markdown and keeps the 5-tab background pool clean.
    - For **fire-and-forget / async dispatch** (especially on cold start), pass `wait_for_completion: false` to receive `status: "dispatched"` immediately, then call `castor_inspect` later only if you need the response.
+   - **Productivity options (`attachments`, `inline_files`, `model`)**:
+     - `attachments`: up to 5 local files (10MB/file, 20MB total; `realpath`-validated, blocks `.env`/`.ssh`/`.aws`/`.kube`/keys/executables; optional `CASTOR_ATTACHMENT_ROOTS` allowlist) injected natively via `fileInput`/`DataTransfer`.
+     - `inline_files`: up to 10 code files (128KB/slice, 256KB total; 1-based inclusive line slicing) with per-`chat_id` SHA-256 deduplication omitting unchanged slices as compact stubs (`pending -> real chatId` migrated).
+     - `model`: switch/verify via `bard-mode-switcher` (`Fast`/`Flash`, `Thinking`, `Pro`, `Deep Research`); Thinking/Pro/Deep Research models adaptively default to `180s` timeout when `wait_timeout_sec` is omitted.
    - Always capture the returned `chat_id` for follow-ups and recovery.
 3. **Use `force_refresh` appropriately when inspecting.**
    - Default `castor_inspect({ chat_id })` (`force_refresh: false`) returns cached markdown immediately if the tab was closed/GC'd.
@@ -87,7 +91,7 @@ Build the workspace once (`pnpm install && pnpm build`), then register `castor-g
   }
 }
 ```
-Optional flags/env: `--account <n>` (`CASTOR_ACCOUNT_INDEX`), `--policy <path>` (`CASTOR_POLICY_PATH`), `--history <path>` (`CASTOR_HISTORY_PATH`), `--queue-path <path>` (`CASTOR_QUEUE_PATH`), `--host` / `--port` (`CASTOR_WS_HOST`, `CASTOR_WS_PORT`, default `127.0.0.1:18960`). If port `18960` is already owned by another Castor daemon, additional `castor-mcp` processes automatically attach as WS proxy clients.
+Optional flags/env: `--account <n>` (`CASTOR_ACCOUNT_INDEX`), `--policy <path>` (`CASTOR_POLICY_PATH`), `--history <path>` (`CASTOR_HISTORY_PATH`), `--queue-path <path>` (`CASTOR_QUEUE_PATH`), `--snapshot-path <path>` (`CASTOR_SNAPSHOT_PATH`, `.castor-snapshots.json` terminal snapshot persistence up to 50 entries/200KB), `--attachment-root <dir>` (`CASTOR_ATTACHMENT_ROOTS`), `--openai-api-key <key>` (`CASTOR_OPENAI_API_KEY`), `--host` / `--port` (`CASTOR_WS_HOST`, `CASTOR_WS_PORT`, default `127.0.0.1:18960`). If port `18960` is already owned by another Castor daemon, additional `castor-mcp` processes attach as WS proxy clients with exponential backoff + jitter reconnect and `ResilientCastorBridge` Leader re-election on Leader exit.
 
 **Streamable HTTP / SSE transport (shared persistent daemon on port `18961`):**
 Start the persistent HTTP MCP daemon from the Castor repo root (recommended for daily use):
@@ -103,12 +107,13 @@ node /path/to/Castor/packages/server/dist/index.js --http --http-port 18961
 Endpoints exposed:
 - Streamable HTTP: `http://127.0.0.1:18961/mcp` (supports automatic 404 session re-handshake recovery if the daemon restarts or `mcp-session-id` expires)
 - Legacy SSE: `http://127.0.0.1:18961/sse` (POST `/messages`)
+- Local OpenAI Chat Compat: `GET http://127.0.0.1:18961/v1/models` & `POST http://127.0.0.1:18961/v1/chat/completions` (supports `stream: true/false`, `castor-gemini`/`gemini-fast`/`gemini-thinking`/`gemini-pro` aliases, `X-Castor-Chat-Id` continuation, `X-Castor-Ephemeral: true`, and optional `CASTOR_OPENAI_API_KEY` Bearer auth)
 - Health check: `GET http://127.0.0.1:18961/health`
 
 ### Tab Orchestration, Message Queue & Cross-Device Sync Notes
 
-- **Unified Tab Pool:** Castor manages both human and MCP Gemini tabs (`1-Chat-1-Tab` isolation, `chrome.storage.session` persistence, busy-demote / idle-promote switching, 5-tab background LRU cap with elastic overload + 5-min TTL alarm GC, queue-protected tab exemption, and single-retry auto-respawn if an active tab closes mid-turn). Unfocused/background tabs use hardened paste+`InputEvent` injection and `MutationObserver` send-button detection.
-- **Persistent Web Message Queue:** Queued prompts created in Gemini Web's composer-docked Shadow DOM bar are persisted authoritatively in `.castor-queues.json` (with offline `chrome.storage.local` cache), restored across reloads/tab switches, and drained silently once idle (strictly after any auto-continue rounds complete, preserving unsent drafts and never colliding with in-flight MCP `castor_chat`).
+- **Unified Tab Pool & Stream/Auto-Scroll Hardening:** Castor manages both human and MCP Gemini tabs (`1-Chat-1-Tab` isolation, `chrome.storage.session` persistence, busy-demote / idle-promote switching, 5-tab background LRU cap with elastic overload + 5-min TTL alarm GC, queue-protected tab exemption, and single-retry auto-respawn). Main-world stream sensing supports both `StreamGenerate` and `processSession` / `:processSession` endpoints; unfocused/background tabs use hardened paste+`InputEvent` injection, `MutationObserver` send-button detection, and smart sticky-bottom auto-scroll (3-tier fallback, 5.5s hydration window, `>120px` user scroll-up unlock, `<=48px` or FAB re-arm).
+- **Persistent Web Message Queue:** Queued prompts created in Gemini Web's composer-docked Shadow DOM bar are persisted authoritatively in `.castor-queues.json` (with offline `chrome.storage.local` cache), auto-scroll to new items while preserving `scrollTop` when browsing older entries, restore across reloads/tab switches, and drain silently once idle (strictly after auto-continue rounds complete, preserving unsent drafts and never colliding with in-flight MCP `castor_chat`).
 - **Dual-Source Cross-Device Session Sensing (`SessionChangeWatcher`):** Combines read-only `batchexecute` sidebar network parsing (with timestamp & partition metadata, 2MB cap) and a 1200ms debounced sidebar `MutationObserver` + multi-tab fallback sentinel (top 30 items, separate `Pinned` / `Recent` baselines in `chrome.storage.session`). Changed idle open tabs auto-reload safely when draft-free and queue-free; changed unopened sessions auto-open in the background under 4 anti-thrash guardrails (5-min manual-close suppression, 2-min intentional-close anti-bounce, 60s per-chat cooldown, max 2 opens per cycle). Still prefer `force_refresh: true` in `castor_inspect` whenever you explicitly need the very latest mobile turns on demand.
 
 ### CLI Diagnostics
