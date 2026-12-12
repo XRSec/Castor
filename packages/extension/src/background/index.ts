@@ -35,11 +35,13 @@ import type {
   ScrapeChatsContentResponse,
   ScrapeSidebarTopResponse,
   SendPromptContentResponse,
+  SidebarChatItem,
 } from "../shared/messages.js";
 import { performTrustedClick } from "./debuggerClick.js";
 import { MessageQueueStore, resolveQueueChatKey } from "./messageQueue.js";
 import { QueueDrainCoordinator } from "./queueCoordinator.js";
 import { createExtensionReloadHandler } from "./reloadExtension.js";
+import { SessionChangeWatcher } from "./sessionChangeWatcher.js";
 import {
   GeminiTabPool,
   MidTurnRespawnController,
@@ -49,14 +51,13 @@ import { DaemonWsClient } from "./wsClient.js";
 
 const EXTENSION_VERSION = "0.1.0";
 const TAB_GC_ALARM_NAME = "castor-tab-gc";
-const SIDEBAR_SENSE_COOLDOWN_MS = 30_000;
 
 const tabTitleCache = new Map<number, string>();
 const reconcilingChatTargets = new Map<string, number | "opening">();
 const approvedToolsByChat = new Map<string, AutoApprovedToolLog[]>();
-const sidebarSenseCooldown = new Map<string, number>();
 const mcpSendInFlightTabs = new Set<number>();
 const mcpSendInFlightChats = new Set<string>();
+const sessionChangeWatcher = new SessionChangeWatcher();
 const wsClient = new DaemonWsClient({
   onRpcRequest: handleDaemonRpcRequest,
   onConnected: () => {
@@ -80,11 +81,6 @@ const wsClient = new DaemonWsClient({
 
 const messageQueue = new MessageQueueStore({ backend: wsClient });
 
-const previousSidebarTopSnapshot = new Map<
-  string,
-  { index: number; title: string }
->();
-let hasInitialSidebarSnapshot = false;
 let lastSentinelPollAt = 0;
 let sentinelInFlight = false;
 
@@ -250,6 +246,16 @@ const tabPool = new GeminiTabPool({
   },
   onTabRemoved: (info) => {
     tabTitleCache.delete(info.tabId);
+    if (info.chatId && !isPendingChatId(info.chatId)) {
+      const closedChatId = normalizeChatId(info.chatId, info.tabId);
+      if (!isPendingChatId(closedChatId)) {
+        if (info.intentional) {
+          sessionChangeWatcher.recordIntentionalClose(closedChatId);
+        } else {
+          sessionChangeWatcher.recordManualClose(closedChatId);
+        }
+      }
+    }
     if (info.intentional) {
       return;
     }
@@ -982,6 +988,82 @@ async function handleTurnDetached(
   }
 }
 
+async function handleSidebarSnapshot(
+  source: "network" | "dom",
+  chats: SidebarChatItem[],
+  fallbackAccountIndex?: number,
+): Promise<void> {
+  await sessionChangeWatcher.init();
+
+  const plan = sessionChangeWatcher.processSnapshot({
+    source,
+    chats,
+    isChatOpen: (chatId) => tabPool.getTabIdForChat(chatId) !== undefined,
+    isChatIdle: (chatId) => {
+      const openTabId = tabPool.getTabIdForChat(chatId);
+      return openTabId !== undefined && tabPool.isTabIdle(openTabId);
+    },
+  });
+
+  const toOpenIds = new Set(plan.toOpen.map((item) => item.chatId));
+
+  for (const item of plan.newlyObserved) {
+    if (toOpenIds.has(item.chatId)) {
+      continue;
+    }
+    wsClient.sendEvent("session_observed", {
+      chatId: item.chatId,
+      url: item.url,
+      ...(item.title ? { title: item.title } : {}),
+      reason: "sidebar_discovered",
+    });
+  }
+
+  for (const item of plan.toOpen) {
+    const accountIndex =
+      parseGeminiUrl(item.url).accountIndex ?? fallbackAccountIndex;
+    void tabPool
+      .openBackgroundTabForChat(item.chatId, accountIndex)
+      .then((resolved) => {
+        wsClient.sendEvent("session_observed", {
+          chatId: item.chatId,
+          tabId: resolved.tabId,
+          url: resolved.url || item.url,
+          ...(item.title ? { title: item.title } : {}),
+          reason: "sidebar_discovered",
+        });
+      })
+      .catch(() => {});
+  }
+
+  for (const item of plan.toReload) {
+    const openTabId = tabPool.getTabIdForChat(item.chatId);
+    if (openTabId === undefined || !tabPool.isTabIdle(openTabId)) {
+      continue;
+    }
+
+    const draftStatus = await sendTabMessage<DraftStatusContentResponse>(
+      openTabId,
+      { type: "castor:getDraftStatus" },
+    ).catch(() => null);
+
+    if (
+      draftStatus &&
+      draftStatus.draftLength === 0 &&
+      !draftStatus.isBusy &&
+      tabPool.isTabIdle(openTabId) &&
+      !messageQueue.hasProtectedQueue(openTabId, item.chatId)
+    ) {
+      wsClient.sendEvent("cache_invalidated", {
+        chatId: item.chatId,
+        tabId: openTabId,
+        reason: "sidebar_promoted",
+      });
+      void tabPool.reloadTabAndWaitReady(openTabId).catch(() => {});
+    }
+  }
+}
+
 async function runCrossDeviceSentinel(
   trigger: "alarm" | "focus",
 ): Promise<void> {
@@ -998,92 +1080,52 @@ async function runCrossDeviceSentinel(
   }
 
   const records = tabPool.listTabRecords();
-  let probeTabId: number | undefined;
+  const activeIdleTabs: Array<{ tabId: number; url?: string }> = [];
+  const otherIdleTabs: Array<{ tabId: number; url?: string }> = [];
+
   for (const rec of records) {
     if (rec.state !== TurnState.IDLE) {
       continue;
     }
     const live = await chrome.tabs.get(rec.tabId).catch(() => null);
-    if (live && !live.discarded) {
-      probeTabId = rec.tabId;
-      if (rec.active) {
-        break;
-      }
+    if (!live || live.discarded) {
+      continue;
+    }
+    const candidate = { tabId: rec.tabId, url: live.url ?? rec.url };
+    if (rec.active) {
+      activeIdleTabs.push(candidate);
+    } else {
+      otherIdleTabs.push(candidate);
     }
   }
 
-  if (probeTabId === undefined) {
+  const probeCandidates = [...activeIdleTabs, ...otherIdleTabs];
+  if (probeCandidates.length === 0) {
     return;
   }
 
   sentinelInFlight = true;
   lastSentinelPollAt = now;
   try {
-    const res = await sendTabMessage<ScrapeSidebarTopResponse>(probeTabId, {
-      type: "castor:scrapeSidebarTop",
-      limit: 10,
-    }).catch(() => null);
+    for (const candidate of probeCandidates) {
+      const res = await sendTabMessage<ScrapeSidebarTopResponse>(
+        candidate.tabId,
+        {
+          type: "castor:scrapeSidebarTop",
+          limit: 30,
+        },
+      ).catch(() => null);
 
-    if (!res?.chats || res.chats.length === 0) {
-      return;
-    }
-
-    for (const item of res.chats) {
-      if (!item.chatId || isPendingChatId(item.chatId)) {
+      if (!res?.chats || res.chats.length === 0) {
         continue;
       }
-      const prev = previousSidebarTopSnapshot.get(item.chatId);
-      const openTabId = tabPool.getTabIdForChat(item.chatId);
 
-      if (!prev && openTabId === undefined) {
-        wsClient.sendEvent("session_observed", {
-          chatId: item.chatId,
-          url: item.url,
-          ...(item.title ? { title: item.title } : {}),
-          reason: "sidebar_discovered",
-        });
-      }
-
-      if (
-        hasInitialSidebarSnapshot &&
-        item.index === 0 &&
-        (!prev || prev.index > 0) &&
-        openTabId !== undefined &&
-        tabPool.isTabIdle(openTabId)
-      ) {
-        wsClient.sendEvent("cache_invalidated", {
-          chatId: item.chatId,
-          tabId: openTabId,
-          reason: "sidebar_promoted",
-        });
-
-        const draftStatus = await sendTabMessage<DraftStatusContentResponse>(
-          openTabId,
-          { type: "castor:getDraftStatus" },
-        ).catch(() => null);
-
-        if (
-          draftStatus &&
-          draftStatus.draftLength === 0 &&
-          !draftStatus.isBusy &&
-          tabPool.isTabIdle(openTabId) &&
-          !messageQueue.hasProtectedQueue(openTabId, item.chatId)
-        ) {
-          void tabPool.reloadTabAndWaitReady(openTabId).catch(() => {});
-        }
-      }
+      const tabAccountIndex = candidate.url
+        ? parseGeminiUrl(candidate.url).accountIndex
+        : undefined;
+      await handleSidebarSnapshot("dom", res.chats, tabAccountIndex);
+      break;
     }
-
-    previousSidebarTopSnapshot.clear();
-    for (const item of res.chats) {
-      if (item.chatId && !isPendingChatId(item.chatId)) {
-        previousSidebarTopSnapshot.set(item.chatId, {
-          index: item.index,
-          title: item.title,
-        });
-      }
-    }
-    hasInitialSidebarSnapshot = true;
   } finally {
     sentinelInFlight = false;
   }
@@ -1414,32 +1456,29 @@ chrome.runtime.onMessage.addListener(
         return false;
       }
 
+      case "castor:sidebarNetworkSync": {
+        const senderAccountIndex = sender.tab?.url
+          ? parseGeminiUrl(sender.tab.url).accountIndex
+          : undefined;
+        void handleSidebarSnapshot("network", message.chats, senderAccountIndex);
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      case "castor:sidebarDomSync": {
+        const senderAccountIndex = sender.tab?.url
+          ? parseGeminiUrl(sender.tab.url).accountIndex
+          : undefined;
+        void handleSidebarSnapshot("dom", message.chats, senderAccountIndex);
+        sendResponse({ ok: true });
+        return false;
+      }
+
       case "castor:sidebarActiveChats": {
         const senderAccountIndex = sender.tab?.url
           ? parseGeminiUrl(sender.tab.url).accountIndex
           : undefined;
-        const now = Date.now();
-        for (const item of message.chats) {
-          if (!item.isActive || !item.chatId || isPendingChatId(item.chatId)) {
-            continue;
-          }
-          if (tabPool.getTabIdForChat(item.chatId) !== undefined) {
-            continue;
-          }
-          const lastAttempt = sidebarSenseCooldown.get(item.chatId);
-          if (
-            lastAttempt !== undefined &&
-            now - lastAttempt < SIDEBAR_SENSE_COOLDOWN_MS
-          ) {
-            continue;
-          }
-          sidebarSenseCooldown.set(item.chatId, now);
-          const itemAccountIndex =
-            parseGeminiUrl(item.url).accountIndex ?? senderAccountIndex;
-          void tabPool
-            .openBackgroundTabForChat(item.chatId, itemAccountIndex)
-            .catch(() => {});
-        }
+        void handleSidebarSnapshot("dom", message.chats, senderAccountIndex);
         sendResponse({ ok: true });
         return false;
       }
@@ -1682,6 +1721,7 @@ chrome.runtime.onInstalled.addListener(() => {
   setupTabGcAndSentinel();
   void tabPool.init();
   void messageQueue.init();
+  void sessionChangeWatcher.init();
 });
 
 chrome.runtime.onStartup.addListener(() => {
@@ -1689,9 +1729,11 @@ chrome.runtime.onStartup.addListener(() => {
   setupTabGcAndSentinel();
   void tabPool.init();
   void messageQueue.init();
+  void sessionChangeWatcher.init();
 });
 
 setupTabGcAndSentinel();
 void tabPool.init();
 void messageQueue.init();
+void sessionChangeWatcher.init();
 wsClient.start();

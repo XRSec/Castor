@@ -3,11 +3,17 @@ import {
   CASTOR_ARM_CLIPBOARD_EVENT,
   CASTOR_CLIPBOARD_CAPTURED_EVENT,
   CASTOR_NETWORK_EVENT,
+  CASTOR_SIDEBAR_NETWORK_EVENT,
   type ArmClipboardDetail,
   type ClipboardCapturedDetail,
+  type SidebarNetworkEventDetail,
   type StreamNetworkEventDetail,
   type StreamNetworkPhase,
 } from "../shared/messages.js";
+import {
+  MAX_BATCHEXECUTE_PARSE_BYTES,
+  parseBatchexecuteSidebarChats,
+} from "./sidebarNetworkParser.js";
 
 interface ArmedClipboardState {
   token: string;
@@ -17,6 +23,7 @@ interface ArmedClipboardState {
 interface XhrTrackingMeta {
   url: string;
   isStreamGenerate: boolean;
+  isBatchexecute: boolean;
   ttfbEmitted: boolean;
   terminalEmitted: boolean;
 }
@@ -52,6 +59,129 @@ function emitNetworkEvent(
     );
   } catch {
     // Never interfere with host page execution.
+  }
+}
+
+function emitSidebarNetworkEvent(
+  transport: "fetch" | "xhr",
+  url: string,
+  rawText: string,
+): void {
+  if (!rawText || rawText.length > MAX_BATCHEXECUTE_PARSE_BYTES) {
+    return;
+  }
+  try {
+    const chats = parseBatchexecuteSidebarChats(rawText);
+    if (chats.length === 0) {
+      return;
+    }
+    const detail: SidebarNetworkEventDetail = {
+      transport,
+      url,
+      chats,
+      timestamp: Date.now(),
+    };
+    window.dispatchEvent(
+      new CustomEvent<SidebarNetworkEventDetail>(CASTOR_SIDEBAR_NETWORK_EVENT, {
+        detail,
+      }),
+    );
+  } catch {
+    // Never interfere with host page execution.
+  }
+}
+
+async function readResponseTextBounded(
+  response: Response,
+): Promise<string | null> {
+  const body = response.body;
+  if (!body) {
+    const text = await response.text();
+    return text.length <= MAX_BATCHEXECUTE_PARSE_BYTES ? text : null;
+  }
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const chunks: string[] = [];
+  let totalBytes = 0;
+  let totalChars = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        const tail = decoder.decode();
+        if (tail) {
+          totalChars += tail.length;
+          if (totalChars > MAX_BATCHEXECUTE_PARSE_BYTES) {
+            return null;
+          }
+          chunks.push(tail);
+        }
+        return chunks.join("");
+      }
+      if (!value) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_BATCHEXECUTE_PARSE_BYTES) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      const chunkText = decoder.decode(value, { stream: true });
+      totalChars += chunkText.length;
+      if (totalChars > MAX_BATCHEXECUTE_PARSE_BYTES) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(chunkText);
+    }
+  } catch {
+    return null;
+  }
+}
+
+function observeBatchexecuteFetch(response: Response, url: string): void {
+  if (!response.ok) {
+    return;
+  }
+  try {
+    const rawLen = response.headers?.get?.("content-length");
+    if (rawLen !== null && rawLen !== undefined) {
+      const parsedLen = Number.parseInt(rawLen, 10);
+      if (Number.isFinite(parsedLen) && parsedLen > MAX_BATCHEXECUTE_PARSE_BYTES) {
+        return;
+      }
+    }
+    const clone = response.clone();
+    void readResponseTextBounded(clone).then((text) => {
+      if (text) {
+        emitSidebarNetworkEvent("fetch", url, text);
+      }
+    });
+  } catch {
+    // response.clone() failed; do not delay or alter response.
+  }
+}
+
+function handleBatchexecuteXhrLoad(xhr: XMLHttpRequest, url: string): void {
+  try {
+    if (
+      xhr.status < 200 ||
+      xhr.status >= 300 ||
+      (xhr.responseType !== "" && xhr.responseType !== "text")
+    ) {
+      return;
+    }
+    const text = xhr.responseText;
+    if (
+      typeof text === "string" &&
+      text.length > 0 &&
+      text.length <= MAX_BATCHEXECUTE_PARSE_BYTES
+    ) {
+      emitSidebarNetworkEvent("xhr", url, text);
+    }
+  } catch {
+    // Ignore XHR responseText access errors.
   }
 }
 
@@ -148,6 +278,7 @@ function extractFetchUrl(input: RequestInfo | URL): string {
     ): Promise<Response> {
       const url = extractFetchUrl(input);
       const isStreamGenerate = url.includes("StreamGenerate");
+      const isBatchexecute = url.includes("batchexecute");
 
       if (isStreamGenerate) {
         emitNetworkEvent("fetch", "request_start", url);
@@ -159,54 +290,59 @@ function extractFetchUrl(input: RequestInfo | URL): string {
         arguments,
       ) as Promise<Response>;
 
-      if (!isStreamGenerate) {
+      if (!isStreamGenerate && !isBatchexecute) {
         return fetchPromise;
       }
 
       return fetchPromise.then(
         (response) => {
           try {
-            if (response.ok) {
-              emitNetworkEvent("fetch", "ttfb_200", url, {
-                status: response.status,
-              });
-            } else {
-              emitNetworkEvent("fetch", "stream_error", url, {
-                status: response.status,
-                error: `HTTP ${response.status}`,
-              });
-            }
-
-            try {
-              const clone = response.clone();
-              const body = clone.body;
-              if (body) {
-                const reader = body.getReader();
-                void (async () => {
-                  try {
-                    while (true) {
-                      const { done } = await reader.read();
-                      if (done) {
-                        emitNetworkEvent("fetch", "stream_eof", url, {
-                          status: response.status,
-                        });
-                        break;
-                      }
-                    }
-                  } catch (err) {
-                    emitNetworkEvent("fetch", "stream_error", url, {
-                      status: response.status,
-                      error: err instanceof Error ? err.message : String(err),
-                    });
-                  }
-                })();
-              } else if (response.ok) {
-                emitNetworkEvent("fetch", "stream_eof", url, {
+            if (isStreamGenerate) {
+              if (response.ok) {
+                emitNetworkEvent("fetch", "ttfb_200", url, {
                   status: response.status,
                 });
+              } else {
+                emitNetworkEvent("fetch", "stream_error", url, {
+                  status: response.status,
+                  error: `HTTP ${response.status}`,
+                });
               }
-            } catch {
-              // response.clone() failed; do not delay or alter response.
+
+              try {
+                const clone = response.clone();
+                const body = clone.body;
+                if (body) {
+                  const reader = body.getReader();
+                  void (async () => {
+                    try {
+                      while (true) {
+                        const { done } = await reader.read();
+                        if (done) {
+                          emitNetworkEvent("fetch", "stream_eof", url, {
+                            status: response.status,
+                          });
+                          break;
+                        }
+                      }
+                    } catch (err) {
+                      emitNetworkEvent("fetch", "stream_error", url, {
+                        status: response.status,
+                        error: err instanceof Error ? err.message : String(err),
+                      });
+                    }
+                  })();
+                } else if (response.ok) {
+                  emitNetworkEvent("fetch", "stream_eof", url, {
+                    status: response.status,
+                  });
+                }
+              } catch {
+                // response.clone() failed; do not delay or alter response.
+              }
+            }
+            if (isBatchexecute) {
+              observeBatchexecuteFetch(response, url);
             }
           } catch {
             // Never interfere with returning the original Response.
@@ -214,9 +350,11 @@ function extractFetchUrl(input: RequestInfo | URL): string {
           return response;
         },
         (err) => {
-          emitNetworkEvent("fetch", "stream_error", url, {
-            error: err instanceof Error ? err.message : String(err),
-          });
+          if (isStreamGenerate) {
+            emitNetworkEvent("fetch", "stream_error", url, {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
           throw err;
         },
       );
@@ -287,7 +425,13 @@ function extractFetchUrl(input: RequestInfo | URL): string {
 
       xhr.addEventListener("load", () => {
         const meta = xhrMetaMap.get(xhr);
-        if (!meta || !meta.isStreamGenerate || meta.terminalEmitted) {
+        if (!meta) {
+          return;
+        }
+        if (meta.isBatchexecute) {
+          handleBatchexecuteXhrLoad(xhr, meta.url);
+        }
+        if (!meta.isStreamGenerate || meta.terminalEmitted) {
           return;
         }
         if (xhr.status >= 200 && xhr.status < 300) {
@@ -360,6 +504,7 @@ function extractFetchUrl(input: RequestInfo | URL): string {
         xhrMetaMap.set(this, {
           url: urlStr,
           isStreamGenerate: urlStr.includes("StreamGenerate"),
+          isBatchexecute: urlStr.includes("batchexecute"),
           ttfbEmitted: false,
           terminalEmitted: false,
         });
@@ -371,11 +516,13 @@ function extractFetchUrl(input: RequestInfo | URL): string {
 
     const wrappedSend = function (this: XMLHttpRequest): void {
       const meta = xhrMetaMap.get(this);
-      if (meta?.isStreamGenerate) {
-        meta.ttfbEmitted = false;
-        meta.terminalEmitted = false;
+      if (meta?.isStreamGenerate || meta?.isBatchexecute) {
+        if (meta.isStreamGenerate) {
+          meta.ttfbEmitted = false;
+          meta.terminalEmitted = false;
+          emitNetworkEvent("xhr", "request_start", meta.url);
+        }
         attachXhrListeners(this);
-        emitNetworkEvent("xhr", "request_start", meta.url);
       }
       Reflect.apply(originalSend, this, arguments);
     };

@@ -18,7 +18,9 @@ export type ProbeName =
   | "sidebarChatLinks"
   | "sidebarNavSwitches"
   | "searchInput"
-  | "searchResults";
+  | "searchResults"
+  | "chatScrollContainer"
+  | "backToBottomButton";
 
 export const PROBE_SELECTORS: Record<ProbeName, readonly string[]> = {
   inputEditor: [
@@ -188,6 +190,19 @@ export const PROBE_SELECTORS: Record<ProbeName, readonly string[]> = {
     '[data-test-id="search-result"] a[href*="/app/"]',
     '.search-results a[href*="/app/"]',
     'main a[href*="/app/"]',
+  ],
+  chatScrollContainer: [
+    "chat-window-content infinite-scroller",
+    "infinite-scroller.chat-history",
+    '[data-test-id="chat-history-container"]',
+  ],
+  backToBottomButton: [
+    "back-to-bottom-fab button",
+    "back-to-bottom-fab",
+    'button[aria-label*="Scroll to bottom" i]',
+    'button[aria-label*="Back to bottom" i]',
+    'button[aria-label*="回到底部" i]',
+    'button[aria-label*="滚到底部" i]',
   ],
 };
 

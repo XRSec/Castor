@@ -7,7 +7,7 @@
 import { isGeminiChatRoute, parseGeminiUrl } from "@castor/shared";
 import { queryProbe } from "../dom/selectors.js";
 import type { ChatQueueSnapshot, QueuedMessageItem } from "../shared/messages.js";
-import { formatQueuePreview, getQueueStatusHint } from "./queueLogic.js";
+import { computeQueueListScrollDecision, formatQueuePreview, getQueueStatusHint } from "./queueLogic.js";
 
 export interface CastorQueueUiOptions {
   onEnqueueFromInput: () => void;
@@ -24,8 +24,7 @@ type UiTheme = "light" | "dark";
 type PillVariant = "active" | "sending" | "paused" | "idle";
 
 const HOST_ID = "castor-queue-ui-host";
-const COMPOSER_PRIMARY_SELECTOR =
-  "input-container, form, .input-container, .input-area-container, input-area-v2";
+const COMPOSER_PRIMARY_SELECTOR = "input-container, form, .input-container, .input-area-container, input-area-v2";
 const COMPOSER_SECONDARY_SELECTOR = ".input-area, .text-input-field";
 
 const QUEUE_STYLES = `
@@ -69,12 +68,7 @@ function parseColorLuminance(color: string): number | null {
     );
   if (!m) return null;
   const rawAlpha = m[4];
-  const alpha =
-    rawAlpha === undefined
-      ? 1
-      : rawAlpha.endsWith("%")
-        ? Number(rawAlpha.slice(0, -1)) / 100
-        : Number(rawAlpha);
+  const alpha = rawAlpha === undefined ? 1 : rawAlpha.endsWith("%") ? Number(rawAlpha.slice(0, -1)) / 100 : Number(rawAlpha);
   if (!Number.isFinite(alpha) || alpha <= 0.05) return null;
   return (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255;
 }
@@ -103,13 +97,7 @@ function detectGeminiTheme(): UiTheme {
 }
 
 function isComposerRectValid(rect: DOMRect): boolean {
-  return (
-    typeof window !== "undefined" &&
-    rect.width >= 240 &&
-    rect.width <= window.innerWidth * 0.96 &&
-    rect.height > 0 &&
-    rect.height <= 460
-  );
+  return typeof window !== "undefined" && rect.width >= 240 && rect.width <= window.innerWidth * 0.96 && rect.height > 0 && rect.height <= 460;
 }
 
 function findComposerContainer(): Element | null {
@@ -125,36 +113,23 @@ function findComposerContainer(): Element | null {
   let node: Element | null = rich?.parentElement ?? editor.parentElement;
   let best: Element | null = null;
   for (let depth = 0; depth < 3 && node; depth += 1) {
-    if (node === document.body || node === document.documentElement || node.tagName.toLowerCase() === "main") {
-      break;
-    }
+    if (node === document.body || node === document.documentElement || node.tagName.toLowerCase() === "main") break;
     if (isComposerRectValid(node.getBoundingClientRect())) best = node;
     node = node.parentElement;
   }
   return best ?? (editor.getBoundingClientRect().width >= 200 ? editor : null);
 }
 
-function getStatusPillInfo(
-  queue: ChatQueueSnapshot,
-  isBusy: boolean,
-): { text: string; variant: PillVariant } {
-  if (queue.items.some((item) => item.status === "dispatching")) {
-    return { text: "发送中...", variant: "sending" };
-  }
+function getStatusPillInfo(queue: ChatQueueSnapshot, isBusy: boolean): { text: string; variant: PillVariant } {
+  if (queue.items.some((item) => item.status === "dispatching")) return { text: "发送中...", variant: "sending" };
   if (queue.paused) {
     const reason = queue.pauseReason?.trim();
-    const text = reason ? (reason.startsWith("已暂停") ? reason : `已暂停：${reason}`) : "已暂停";
-    return { text, variant: "paused" };
+    return { text: reason ? (reason.startsWith("已暂停") ? reason : `已暂停：${reason}`) : "已暂停", variant: "paused" };
   }
-  if (isBusy) return { text: "自动发送中 · “继续”优先", variant: "active" };
-  return { text: "空闲待发", variant: "idle" };
+  return isBusy ? { text: "自动发送中 · “继续”优先", variant: "active" } : { text: "空闲待发", variant: "idle" };
 }
 
-function makeEl<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
+function makeEl<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
   const el = document.createElement(tag);
   el.className = className;
   if (text !== undefined) el.textContent = text;
@@ -171,6 +146,8 @@ export class CastorQueueUi {
   private collapsed = false;
   private editingItemId: string | null = null;
   private editingDraft = "";
+  private prevItemIds = new Set<string>();
+  private lastRenderedChatKey = "";
   private observedComposer: Element | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private themeObserver: MutationObserver | null = null;
@@ -198,6 +175,8 @@ export class CastorQueueUi {
     this.observedComposer = null;
     this.editingItemId = null;
     this.editingDraft = "";
+    this.prevItemIds.clear();
+    this.lastRenderedChatKey = "";
   }
 
   setQueue(queue: ChatQueueSnapshot): void {
@@ -213,9 +192,7 @@ export class CastorQueueUi {
   }
 
   setPageState(state: { isBusy: boolean; hasDraft: boolean }): void {
-    if (this.isBusy === state.isBusy && this.hasDraft === state.hasDraft && this.host?.isConnected) {
-      return;
-    }
+    if (this.isBusy === state.isBusy && this.hasDraft === state.hasDraft && this.host?.isConnected) return;
     this.isBusy = state.isBusy;
     this.hasDraft = state.hasDraft;
     this.render();
@@ -332,6 +309,8 @@ export class CastorQueueUi {
 
     if (!isChatRoute || (!hasItems && !showEnqueuePill)) {
       if (this.host) this.host.style.display = "none";
+      this.prevItemIds.clear();
+      if (this.queue.chatKey) this.lastRenderedChatKey = this.queue.chatKey;
       return;
     }
     this.ensureMounted();
@@ -340,9 +319,40 @@ export class CastorQueueUi {
     this.syncTheme();
     this.positionHost();
 
+    const prevList = this.container.querySelector(".list") as HTMLElement | null;
+    const hadPrevList = prevList !== null;
+    const prevScrollTop = prevList?.scrollTop ?? 0;
+    const prevScrollHeight = prevList?.scrollHeight ?? 0;
+    const prevClientHeight = prevList?.clientHeight ?? 0;
+    if (this.queue.chatKey && this.queue.chatKey !== this.lastRenderedChatKey) {
+      this.prevItemIds.clear();
+      this.lastRenderedChatKey = this.queue.chatKey;
+    }
+
     this.container.replaceChildren();
     if (showEnqueuePill) this.container.appendChild(this.buildEnqueuePill());
-    if (hasItems) this.container.appendChild(this.buildQueueCard());
+    if (!hasItems) {
+      this.prevItemIds.clear();
+      return;
+    }
+    this.container.appendChild(this.buildQueueCard());
+    this.applyListScrollDecision(hadPrevList, prevScrollTop, prevScrollHeight, prevClientHeight);
+    this.prevItemIds = new Set(this.queue.items.map((item) => item.id));
+  }
+
+  private applyListScrollDecision(hadPrevList: boolean, prevScrollTop: number, prevScrollHeight: number, prevClientHeight: number): void {
+    const newList = this.container?.querySelector(".list") as HTMLElement | null;
+    if (!newList) return;
+    const decision = computeQueueListScrollDecision({
+      prevItemIds: this.prevItemIds,
+      nextItemIds: this.queue.items.map((item) => item.id),
+      prevScrollTop,
+      prevScrollHeight,
+      prevClientHeight,
+      hadPrevList,
+    });
+    if (decision.action === "scroll_to_bottom") newList.scrollTop = newList.scrollHeight;
+    else if (decision.action === "preserve") newList.scrollTop = decision.scrollTop;
   }
 
   private buildEnqueuePill(): HTMLButtonElement {
@@ -410,8 +420,7 @@ export class CastorQueueUi {
     preview.title = item.text;
     const statusPill = makeEl("span", isDispatching ? "item-status sending" : "item-status", isDispatching ? "发送中" : "等待中");
 
-    const prevIsDispatching =
-      index > 0 && this.queue.items[index - 1]?.status === "dispatching";
+    const prevIsDispatching = index > 0 && this.queue.items[index - 1]?.status === "dispatching";
     const actions = makeEl("div", "item-actions");
     actions.append(
       this.makeButton("↑", "btn icon-btn", () => this.options.onMove(item.id, "up"), isDispatching || index === 0 || prevIsDispatching, "上移"),
@@ -432,9 +441,7 @@ export class CastorQueueUi {
     const row = makeEl("div", "item editing");
     const textarea = makeEl("textarea", "edit-input");
     textarea.value = this.editingDraft;
-    textarea.addEventListener("input", () => {
-      this.editingDraft = textarea.value;
-    });
+    textarea.addEventListener("input", () => { this.editingDraft = textarea.value; });
     textarea.addEventListener("keydown", (event) => {
       event.stopPropagation();
       if (event.key === "Escape") {
@@ -474,13 +481,7 @@ export class CastorQueueUi {
     this.render();
   }
 
-  private makeButton(
-    label: string,
-    className: string,
-    onClick: () => void,
-    disabled = false,
-    title?: string,
-  ): HTMLButtonElement {
+  private makeButton(label: string, className: string, onClick: () => void, disabled = false, title?: string): HTMLButtonElement {
     const btn = makeEl("button", className, label);
     btn.type = "button";
     btn.disabled = disabled;

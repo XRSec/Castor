@@ -10,8 +10,8 @@
 
 Castor 由三部分协作构成：
 
-1. **Chrome MV3 扩展（`packages/extension`）**：运行在 `https://gemini.google.com/` 页面，负责 Prompt 注入、DOM/网络流状态机、工具审批卡拦截、Markdown 剪贴板提取、智能 `"继续"` 与休息提醒弹窗自动关闭。
-2. **本地 Daemon（`packages/server`）**：监听本地 WebSocket（默认 `ws://127.0.0.1:18960`），维护扩展连接、会话历史缓存（`.castor-chats.json`）与 `policy.json` 审批策略引擎。
+1. **Chrome MV3 扩展（`packages/extension`）**：运行在 `https://gemini.google.com/` 页面，负责后台无焦点 Prompt 注入、DOM/网络流状态机、输入框停靠消息队列 UI、工具审批卡拦截、Markdown 剪贴板提取、双源侧边栏跨设备感知、智能 `"继续"` 与休息提醒弹窗自动关闭。
+2. **本地 Daemon（`packages/server`）**：监听本地 WebSocket（默认 `ws://127.0.0.1:18960`），维护扩展连接、会话历史缓存（`.castor-chats.json`）、持久化消息队列存储（`.castor-queues.json`）与 `policy.json` 审批策略引擎。
 3. **MCP Server 传输层（`castor-gemini-mcp`）**：对外提供 **stdio（默认）** 与 **HTTP / SSE（`--http`）** 两种接入方式。
 
 ### Leader / Proxy 多客户端复用
@@ -216,6 +216,7 @@ curl -s http://127.0.0.1:18961/health
 | `--port <port>` | `CASTOR_WS_PORT` | `18960` | Daemon WS 端口（扩展硬编码连接 `18960`） |
 | `--policy <path>` | `CASTOR_POLICY_PATH` | `<repo>/policy.json` | 工具自动审批策略文件路径 |
 | `--history <path>` | `CASTOR_HISTORY_PATH` | `<policy 同目录>/.castor-chats.json` | 本地会话历史索引文件路径 |
+| `--queue-path <path>` | `CASTOR_QUEUE_PATH` | `<policy 同目录>/.castor-queues.json` | 后端权威持久化消息队列文件路径 |
 | `--account <n>` | `CASTOR_ACCOUNT_INDEX` | 未设置 | 默认 Google 账号索引（对应 `/u/<n>` 路由） |
 | `--http` | — | `false` | 启用 HTTP Streamable + SSE MCP 服务 |
 | `--http-port <port>` | `CASTOR_HTTP_PORT` | `18961` | 指定 HTTP 监听端口；设置后自动开启 `--http` |
@@ -351,18 +352,21 @@ pnpm castor:cli reload-ext --delay 200
 
 ---
 
-### 4.4 智能自动 `"继续"`（Auto-Continue）机制
+### 4.4 后台无焦点注入与智能自动 `"继续"`（Auto-Continue）机制
 
-长输出或分步工具任务中，Gemini 有时会停在“请回复继续”之类的中间提示。Castor 在 `packages/extension/src/content/autoContinue.ts` 与 `fsm.ts` 中内置了智能自动续接逻辑：
+长输出或分步工具任务中，标签页常位于后台且 Gemini 可能停在“请回复继续”之类的中间提示。Castor 在 `packages/extension/src/dom/injector.ts`、`extractor.ts`、`content/autoContinue.ts` 与 `fsm.ts` 中提供加固链路：
 
+- **非激活/后台标签页注入与正文提取加固**：
+  - 针对浏览器对后台标签页 `setTimeout` 的节流与非焦点态编辑限制，`injector.ts` 组合 `ClipboardEvent` paste + `InputEvent` 写入 Quill 编辑器，使用 `MutationObserver` 监听发送按钮就绪（4500ms 超时），并在发送前后检查 `stopButton` 防止与进行中的流式生成发生竞态。
+  - `extractor.ts` 自动排除 `<model-thoughts>` 等模型思考过程容器，并完整拼接多段回复的尾段文本，避免长回复或带思考块回复的误判。
 - **精准匹配（防误触发）**：
-  - 仅在回复底部操作栏与复制按钮稳定出现 `800ms`（`ACTION_BAR_STABLE_MS`）后触发检查。
-  - 满足以下任一条件才会自动发送 `"继续"`：
+  - 仅在回复底部操作栏与复制按钮稳定出现 `800ms`（`ACTION_BAR_STABLE_MS`）后（或满足 `footerComplete` 独立判完条件时）触发检查。
+  - 扫描回复末尾最多 **5 行有效文本**，满足以下任一条件才会自动发送 `"继续"`：
     1. 整段回复去除 Markdown 包裹与标点后恰好为 `继续`；
-    2. 最后一条有意义文本（或倒数第二条、当最后一条仅为短状态/括号备注行时）明确要求回复 `"继续"`（如 `请回复继续`、`reply "继续" to continue` 等），同时自动排除否定语境（如 `不要回复继续`）与二选一提示（如 `回复继续或取消`）。
-- **轮次上限与延迟 `IDLE`**：
-  - 单轮任务最多连续自动续接 **`5` 次**（`MAX_AUTO_CONTINUE_ROUNDS = 5`）。
-  - 触发自动 `"继续"` 时，状态机不会提前发出 `IDLE`，因此 `castor_chat` 会持续等待直到所有自动续接轮次全部完成后，才一次性返回最终完整结果。
+    2. 末尾有效行明确要求回复 `"继续"`（支持如 `请回复继续`、裸动词/引号短扩展、`reply "继续" to continue` 等中英文变体），同时自动排除否定语境（如 `不要回复继续`）与二选一提示（如 `回复继续或取消`）。
+- **轮次上限、对账恢复与延迟 `IDLE`**：
+  - 单轮任务最多连续自动续接 **`5` 次**（`MAX_AUTO_CONTINUE_ROUNDS = 5`），支持页面刷新/重载对账恢复（`runReconciliationCore`）后的自动续接与瞬态派发重试，并保留输入框中用户未发送草稿。
+  - 触发自动 `"继续"` 时，状态机不会提前发出 `IDLE`，因此 `castor_chat` 会持续等待直到所有自动续接轮次全部完成后才返回，且**优先级严格高于持久化消息队列**。
 - **适用范围**：同时适用于通过 Castor MCP 发起的会话以及你在 Gemini Web 网页中手动发起的对话。
 
 ---
@@ -380,24 +384,49 @@ pnpm castor:cli reload-ext --delay 200
 - **全量接管与 `chrome.storage.session` 持久化**：无论是人工在浏览器打开还是由 MCP 自动拉起的 `gemini.google.com` 标签页，均纳入统一池管理，并将映射与状态持久化至 `chrome.storage.session`，确保 MV3 Service Worker 休眠唤醒后不丢失标签页绑定关系。
 - **Busy Demote / Idle Promote 零丢包切换**：严格遵守 `1-Chat-1-Tab` 隔离；当某标签页正处于生成/工具执行忙碌态时将其降级保留（Busy Demote）而绝不覆盖导航，新任务或空闲切换会提升复用空闲标签页或另开隔离后台页（Idle Promote），确保进行中的流式输出零丢包。
 - **全局单 `chatId` 胜者选举去重（Survivor-Election）**：若同一 `chatId` 因人工重复打开或路由跳转出现在多个标签页，编排器按活跃度/忙碌态进行胜者选举并清理冗余映射，保证全局唯一 `chatId -> tabId` 权威归属。
-- **5 标签页后台池 LRU 上限 + 弹性超载 + 5 分钟 TTL 定时 GC**：
+- **5 标签页后台池 LRU 上限 + 弹性超载 + 5 分钟 TTL 定时 GC + 队列保护**：
   - 后台 `Castor Pool` 分组上限默认维护 **`5` 个**标签页（`MAX_BACKGROUND_POOL_TABS = 5`），超出时按 LRU 淘汰最久未使用的空闲页。
   - 若当前全部后台页均处于忙碌状态，允许**弹性超载**临时放行新开标签页，待轮次空闲后再回收，不阻塞并发任务。
   - 通过 `chrome.alarms` 周期性执行 **5 分钟（`IDLE_TAB_TTL_MS = 300_000`）TTL GC**，自动关闭长期闲置的后台标签页释放内存。
+  - **队列保护豁免**：存在未发送持久化消息队列的标签页（`hasProtectedQueue`）绝不会被 LRU 淘汰、TTL GC、阅后即焚回收或跨设备哨兵自动重载。
 - **轮次中意外关闭自动重生（Auto-Respawn）**：若处于活跃轮次（非 `IDLE` / `ERROR`）的标签页被意外关闭，编排器会在短暂延迟（`300ms`）后自动重生恢复（**每轮次限一次**），避免单次误关直接中断长任务。
-- **侧边栏活跃会话自动感知**：自动监听并感知 Gemini 页面侧边栏当前高亮激活的会话变化（`sidebar_discovered` / `switched`），即时同步 `session_observed` 事件给本地 Daemon。
 
 ---
 
-### 4.7 Cross-Device Mobile Sync & Stale-Tab Auto-Reload（跨设备同步与陈旧页自动重载）
+### 4.7 Gemini Web 持久化消息队列（Message Queue）
 
-当你在手机端 Gemini App 或其它设备上继续了某个历史对话时，本地已打开的桌面浏览器标签页与缓存可能处于陈旧状态。Castor 的跨设备同步哨兵会自动弥合这一差距：
+在 Gemini Web 生成长回复期间，用户可以提前输入多条后续指令并按序排队自动发送：
 
-- **双触发巡检（Window Focus + 90s 侧边栏低频检查）**：
-  - **窗口聚焦检测**：浏览器窗口重新获得焦点时触发侧边栏增量核对（带 **`15s` 冷却时间** `CROSS_DEVICE_FOCUS_COOLDOWN_MS = 15_000`）。
-  - **低频定时巡检**：后台以 **`90s` 间隔**（`CROSS_DEVICE_POLL_INTERVAL_MS = 90_000`）低频扫描侧边栏活跃会话与顺序变动。
-- **跨设备对话本地持久化**：将手机端/远端新产生或更新的会话标题、URL 与摘要同步写入 `.castor-chats.json` 索引，使 `castor_find_chats` 可即时发现这些对话。
-- **陈旧标签页安全自动重载与缓存失效**：当哨兵检测到侧边栏某会话已在远端更新，而桌面端对应标签页处于陈旧状态且**输入框草稿为空**（避免覆盖用户未发送的输入）时，会自动触发标签页重载并广播 `cache_invalidated` 事件失效旧缓存；如标签页已关闭，Agent 可直接传 `force_refresh: true` 调用 `castor_inspect` 主动拉取最新手机端/云端轮次。
+- **后端权威存储 + 离线双写**：
+  - `@castor/server` 的 `QueueStore` 将各会话队列持久化至 `<repo_root>/.castor-queues.json`（可通过 `--queue-path` / `CASTOR_QUEUE_PATH` 自定义），并通过 `daemon.queue*` RPC 与扩展同步。
+  - 扩展侧 `MessageQueueStore` 同时维护 `chrome.storage.local` 离线热缓存，Daemon 重连时自动无损合并，并在 Service Worker 冷启动崩溃恢复时自动将残留 `dispatching` 项回滚为 `pending` 并暂停防重复发送。
+- **Shadow DOM 输入框停靠 UI（`queueUi.ts`）**：
+  - 紧贴 Gemini 底部输入框上方渲染并随布局缩放自适应对齐，自动匹配浅/深色主题；页面空闲且队列为空、无忙碌草稿时完全隐藏。
+  - 忙碌状态下按 `Enter`（自动排除 `Shift/Ctrl/Meta/Alt+Enter` 与输入法组合态）或点击 `+ 加入队列` 即可入队；支持行内编辑、`↑`/`↓` 调序、回填至输入框、单条删除、暂停/继续、立即发送与清空；支持 F5 刷新与标签页切换后即时恢复。
+- **静默自动派发与严格优先级**：
+  - 轮次稳定进入 `IDLE`（`350ms` settle）后由后台 `QueueDrainCoordinator` 静默派发队头消息（不抢焦点、不与在途 MCP `castor_chat` 冲突、发送后无损恢复输入框未发草稿）；遇 `ERROR` 自动暂停，遇 `NEEDS_HUMAN_APPROVAL` 静默等待。
+  - **自动 `"继续"` 严格优先于队列**：仅当当前轮次的所有自动 `"继续"` 全部结束并真正进入 `IDLE` 后，才会发送下一条排队消息。
+
+---
+
+### 4.8 双源跨设备 / 未打开会话变化感知（SessionChangeWatcher）
+
+当你在手机端 Gemini App 或其它设备发起新对话或续写历史会话（包括**置顶区**与**未打开的会话**）时，Castor 通过**网络 + DOM 双源感知**自动同步与打开：
+
+- **双源数据捕获（Network + DOM）**：
+  - **只读 `batchexecute` 网络拦截（MAIN 世界）**：在不修改请求与响应、不硬编码单一 `rpcid`、且严格限制 `2MB` 解析上限的前提下，异步解析侧边栏会话列表与服务端时间戳（支持 `[epochSec, nanos]`、毫秒/秒级时间戳）及置顶标记，即时通过 `castor:sidebarNetworkSync` 上报后台。
+  - **防抖 DOM 监听 + 多标签页兜底巡检**：内容脚本对 `conversations-list` / `side-navigation-content` 建立 `1200ms` 防抖 `MutationObserver`，同时保留窗口聚焦（`15s` 冷却）+ `90s` 周期性多标签页轮询哨兵（依次探测所有非丢弃空闲 Gemini 标签页，直至拿到非空列表），默认抓取前 **`30` 条**并识别置顶（`Pinned`）与最近（`Recent`）双分区。
+- **分区变化检测与冷启动基线（`SessionChangeWatcher`）**：
+  - 基线快照持久化于 `chrome.storage.session`（抵抗 MV3 Service Worker 重启）；冷启动首次同步仅建立基线并上报 `session_observed`，绝不批量误开历史会话。
+  - 独立追踪 `Pinned` 与 `Recent` 两个分区（解除旧版 `index === 0` 限制，即使存在大量置顶会话也能识别最近区变化）：满足 `updatedAtMs` 严格递增、`isActive === true`、同分区排名上升、或基线后新会话出现在分区前 3 位任一条件即判定为变化；排名下降或仅切换置顶状态不会误触发。
+- **自动后台打开 + 陈旧页安全重载 + 四重防抖护栏**：
+  - **已打开空闲页**：满足无草稿、非忙碌、无保护消息队列时自动重载并发送 `cache_invalidated`（`reason: "sidebar_promoted"`）。
+  - **未打开变化会话**：自动调用 `openBackgroundTabForChat` 在后台静默打开并上报 `session_observed`，并受四重护栏保护：
+    1. **人工关闭抑制（5 分钟）**：用户手动关闭的会话 5 分钟内不再自动重开，除非出现严格更新的 `updatedAtMs` 或 `isActive === true`；
+    2. **主动/阅后即焚关闭防反弹（2 分钟）**：由 Castor 主动关闭（如 `ephemeral` 或 GC）的会话 2 分钟内不反弹重开，除非有更晚的新更新；
+    3. **单会话冷却（60 秒）**：同一 `chatId` 60 秒内最多自动后台打开一次；
+    4. **单周期突发上限（最多 2 个）**：单次同步最多打开 2 个未打开会话，按 `isActive` -> 最新 `updatedAtMs` -> 分区最靠前排序。
+  - 如需在任意时刻强制读取最新远端内容，Agent 仍可直接传 `force_refresh: true` 调用 `castor_inspect`。
 
 ---
 

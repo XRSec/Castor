@@ -1,7 +1,7 @@
 /**
  * Purpose: Pure, DOM-free helper functions for busy-time prompt queue interception, preview formatting, status hints, and chat key matching.
  * Context: Used by the isolated content script and Shadow DOM queue UI to keep keyboard and queue matching logic unit-testable.
- * Exports/Usage: Exports `shouldInterceptEnterToEnqueue`, `formatQueuePreview`, `getQueueStatusHint`, and `doesQueueUpdateMatchPage`.
+ * Exports/Usage: Exports `shouldInterceptEnterToEnqueue`, `formatQueuePreview`, `getQueueStatusHint`, `doesQueueUpdateMatchPage`, and `computeQueueListScrollDecision`.
  * Prerequisites: Consumes `ChatQueueSnapshot` from `../shared/messages.js`; no DOM or browser globals required.
  */
 import type { ChatQueueSnapshot } from "../shared/messages.js";
@@ -90,4 +90,41 @@ export function doesQueueUpdateMatchPage(
     return queueChatKey === normalizedChatId;
   }
   return queueChatKey.startsWith("tab:");
+}
+
+export interface QueueListScrollInput {
+  prevItemIds: ReadonlySet<string>;
+  nextItemIds: readonly string[];
+  prevScrollTop: number;
+  prevScrollHeight: number;
+  prevClientHeight: number;
+  hadPrevList: boolean;
+  nearBottomThresholdPx?: number;
+}
+
+export type QueueListScrollDecision =
+  | { action: "scroll_to_bottom" }
+  | { action: "preserve"; scrollTop: number }
+  | { action: "none" };
+
+export function computeQueueListScrollDecision(
+  input: QueueListScrollInput,
+): QueueListScrollDecision {
+  const hasAddedItem = input.nextItemIds.some(
+    (id) => !input.prevItemIds.has(id),
+  );
+  if (hasAddedItem) {
+    return { action: "scroll_to_bottom" };
+  }
+  const threshold = input.nearBottomThresholdPx ?? 24;
+  const distanceFromBottom =
+    input.prevScrollHeight - input.prevScrollTop - input.prevClientHeight;
+  const wasNearBottom = input.hadPrevList && distanceFromBottom <= threshold;
+  if (wasNearBottom) {
+    return { action: "scroll_to_bottom" };
+  }
+  if (input.hadPrevList) {
+    return { action: "preserve", scrollTop: Math.max(0, input.prevScrollTop) };
+  }
+  return { action: "none" };
 }

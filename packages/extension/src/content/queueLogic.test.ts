@@ -1,5 +1,6 @@
 import type { ChatQueueSnapshot } from "../shared/messages.js";
 import {
+  computeQueueListScrollDecision,
   doesQueueUpdateMatchPage,
   formatQueuePreview,
   getQueueStatusHint,
@@ -233,11 +234,186 @@ function testDoesQueueUpdateMatchPage(): void {
   );
 }
 
+function testComputeQueueListScrollDecision(): void {
+  const initialWithItems = computeQueueListScrollDecision({
+    prevItemIds: new Set(),
+    nextItemIds: ["a", "b"],
+    prevScrollTop: 0,
+    prevScrollHeight: 0,
+    prevClientHeight: 0,
+    hadPrevList: false,
+  });
+  assertEqual(
+    initialWithItems.action,
+    "scroll_to_bottom",
+    "Initial render with items should scroll to bottom",
+  );
+
+  const initialEmpty = computeQueueListScrollDecision({
+    prevItemIds: new Set(),
+    nextItemIds: [],
+    prevScrollTop: 0,
+    prevScrollHeight: 0,
+    prevClientHeight: 0,
+    hadPrevList: false,
+  });
+  assertEqual(
+    initialEmpty.action,
+    "none",
+    "Initial empty list without prev list returns none",
+  );
+
+  const tailAddedWhileScrolledUp = computeQueueListScrollDecision({
+    prevItemIds: new Set(["a", "b"]),
+    nextItemIds: ["a", "b", "c"],
+    prevScrollTop: 20,
+    prevScrollHeight: 400,
+    prevClientHeight: 196,
+    hadPrevList: true,
+  });
+  assertEqual(
+    tailAddedWhileScrolledUp.action,
+    "scroll_to_bottom",
+    "New tail item auto-scrolls to bottom even when scrolled up",
+  );
+
+  const insertedItemWhileScrolledUp = computeQueueListScrollDecision({
+    prevItemIds: new Set(["a", "c"]),
+    nextItemIds: ["a", "b", "c"],
+    prevScrollTop: 20,
+    prevScrollHeight: 400,
+    prevClientHeight: 196,
+    hadPrevList: true,
+  });
+  assertEqual(
+    insertedItemWhileScrolledUp.action,
+    "scroll_to_bottom",
+    "New item anywhere in list auto-scrolls to bottom",
+  );
+
+  const preserveScrolledUp = computeQueueListScrollDecision({
+    prevItemIds: new Set(["a", "b", "c"]),
+    nextItemIds: ["a", "b", "c"],
+    prevScrollTop: 40,
+    prevScrollHeight: 400,
+    prevClientHeight: 196,
+    hadPrevList: true,
+  });
+  assertEqual(preserveScrolledUp.action, "preserve", "Same items preserve scrollTop");
+  if (preserveScrolledUp.action === "preserve") {
+    assertEqual(preserveScrolledUp.scrollTop, 40, "Preserved scrollTop matches previous");
+  }
+
+  const reorderedWhileScrolledUp = computeQueueListScrollDecision({
+    prevItemIds: new Set(["a", "b", "c"]),
+    nextItemIds: ["b", "a", "c"],
+    prevScrollTop: 55,
+    prevScrollHeight: 400,
+    prevClientHeight: 196,
+    hadPrevList: true,
+  });
+  assertEqual(reorderedWhileScrolledUp.action, "preserve", "Reordering preserves scrollTop");
+  if (reorderedWhileScrolledUp.action === "preserve") {
+    assertEqual(reorderedWhileScrolledUp.scrollTop, 55, "Reordered preserved scrollTop");
+  }
+
+  const removedWhileScrolledUp = computeQueueListScrollDecision({
+    prevItemIds: new Set(["a", "b", "c"]),
+    nextItemIds: ["a", "b"],
+    prevScrollTop: 45,
+    prevScrollHeight: 400,
+    prevClientHeight: 196,
+    hadPrevList: true,
+  });
+  assertEqual(removedWhileScrolledUp.action, "preserve", "Removal preserves scrollTop");
+  if (removedWhileScrolledUp.action === "preserve") {
+    assertEqual(removedWhileScrolledUp.scrollTop, 45, "Removal preserved scrollTop");
+  }
+
+  const exactThreshold = computeQueueListScrollDecision({
+    prevItemIds: new Set(["a", "b", "c"]),
+    nextItemIds: ["a", "b", "c"],
+    prevScrollTop: 180,
+    prevScrollHeight: 400,
+    prevClientHeight: 196,
+    hadPrevList: true,
+  });
+  assertEqual(
+    exactThreshold.action,
+    "scroll_to_bottom",
+    "Exact 24px distance from bottom stays pinned to bottom",
+  );
+
+  const justAboveThreshold = computeQueueListScrollDecision({
+    prevItemIds: new Set(["a", "b", "c"]),
+    nextItemIds: ["a", "b", "c"],
+    prevScrollTop: 179,
+    prevScrollHeight: 400,
+    prevClientHeight: 196,
+    hadPrevList: true,
+  });
+  assertEqual(
+    justAboveThreshold.action,
+    "preserve",
+    "25px distance from bottom preserves scrollTop",
+  );
+  if (justAboveThreshold.action === "preserve") {
+    assertEqual(justAboveThreshold.scrollTop, 179, "Preserves 179px scrollTop");
+  }
+
+  const customThreshold = computeQueueListScrollDecision({
+    prevItemIds: new Set(["a", "b", "c"]),
+    nextItemIds: ["a", "b", "c"],
+    prevScrollTop: 165,
+    prevScrollHeight: 400,
+    prevClientHeight: 196,
+    hadPrevList: true,
+    nearBottomThresholdPx: 40,
+  });
+  assertEqual(
+    customThreshold.action,
+    "scroll_to_bottom",
+    "Custom threshold 40px pins 39px distance to bottom",
+  );
+
+  const negativeScrollClamped = computeQueueListScrollDecision({
+    prevItemIds: new Set(["a", "b"]),
+    nextItemIds: ["a", "b"],
+    prevScrollTop: -12,
+    prevScrollHeight: 400,
+    prevClientHeight: 196,
+    hadPrevList: true,
+  });
+  assertEqual(
+    negativeScrollClamped.action,
+    "preserve",
+    "Negative scrollTop preserves clamped value",
+  );
+  if (negativeScrollClamped.action === "preserve") {
+    assertEqual(negativeScrollClamped.scrollTop, 0, "Negative scrollTop clamps to 0");
+  }
+
+  const expandedWithoutNewItems = computeQueueListScrollDecision({
+    prevItemIds: new Set(["a", "b"]),
+    nextItemIds: ["a", "b"],
+    prevScrollTop: 0,
+    prevScrollHeight: 0,
+    prevClientHeight: 0,
+    hadPrevList: false,
+  });
+  assertEqual(
+    expandedWithoutNewItems.action,
+    "none",
+    "No previous list and no added items returns none",
+  );
+}
+
 function run(): void {
   testShouldInterceptEnterToEnqueue();
   testFormatQueuePreview();
   testGetQueueStatusHint();
   testDoesQueueUpdateMatchPage();
+  testComputeQueueListScrollDecision();
   console.log("[queueLogic.test] PASS");
 }
 

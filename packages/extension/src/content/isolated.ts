@@ -1,4 +1,5 @@
 import {
+  buildGeminiAppUrl,
   isGeminiChatRoute,
   parseGeminiUrl,
   type SessionObservedReason,
@@ -18,6 +19,7 @@ import {
 import {
   CASTOR_ALLOW_UNLOAD_EVENT,
   CASTOR_NETWORK_EVENT,
+  CASTOR_SIDEBAR_NETWORK_EVENT,
   type BgToContentMessage,
   type ContentToBgMessage,
   type DraftStatusContentResponse,
@@ -26,9 +28,12 @@ import {
   type QueueActionResponse,
   type ScrapeSidebarTopResponse,
   type SendPromptContentResponse,
+  type SidebarChatItem,
+  type SidebarNetworkEventDetail,
   type StreamNetworkEventDetail,
 } from "../shared/messages.js";
 import { safeSendRuntimeMessage } from "./approval.js";
+import { ChatAutoScrollController } from "./autoScroll.js";
 import {
   extractSidebarItemInfo,
   scrapeSearchResults,
@@ -44,6 +49,8 @@ import {
 import { CastorQueueUi } from "./queueUi.js";
 
 const SIDEBAR_ACTIVE_POLL_MS = 8000;
+const SIDEBAR_DOM_DEBOUNCE_MS = 1200;
+const SIDEBAR_TOP_LIMIT = 30;
 const CASTOR_ISOLATED_SUPERSEDED_EVENT = "castor:isolated-superseded";
 
 declare global {
@@ -75,9 +82,14 @@ declare global {
 
   let devmodeUi: CastorDevModeUi | null = null;
   let queueUi: CastorQueueUi | null = null;
+  let autoScroll: ChatAutoScrollController | null = null;
   let urlWatchTimer: ReturnType<typeof setInterval> | null = null;
   let sidebarSenseTimer: ReturnType<typeof setInterval> | null = null;
+  let sidebarDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let titleObserver: MutationObserver | null = null;
+  let sidebarObserver: MutationObserver | null = null;
+  let observedSidebarEl: Element | null = null;
+  let initialSidebarSyncSent = false;
   let lastObservedHref = window.location.href;
   const initialParsed = parseGeminiUrl(lastObservedHref);
   let lastObservedChatId = initialParsed.chatId;
@@ -92,9 +104,12 @@ declare global {
   let onWindowFocus: (() => void) | null = null;
   let onWindowBeforeUnload: ((event: BeforeUnloadEvent) => void) | null = null;
   let onSuperseded: ((event: Event) => void) | null = null;
+  let onSidebarNetworkEvent: ((event: Event) => void) | null = null;
 
   function shutdownIsolatedRuntime(): void {
     fsm.stop();
+    autoScroll?.stop();
+    autoScroll = null;
     queueUi?.unmount();
     queueUi = null;
     if (urlWatchTimer !== null) {
@@ -105,9 +120,25 @@ declare global {
       clearInterval(sidebarSenseTimer);
       sidebarSenseTimer = null;
     }
+    if (sidebarDebounceTimer !== null) {
+      clearTimeout(sidebarDebounceTimer);
+      sidebarDebounceTimer = null;
+    }
     if (titleObserver) {
       titleObserver.disconnect();
       titleObserver = null;
+    }
+    if (sidebarObserver) {
+      sidebarObserver.disconnect();
+      sidebarObserver = null;
+      observedSidebarEl = null;
+    }
+    if (onSidebarNetworkEvent) {
+      window.removeEventListener(
+        CASTOR_SIDEBAR_NETWORK_EVENT,
+        onSidebarNetworkEvent,
+      );
+      onSidebarNetworkEvent = null;
     }
     if (onDocumentClick) {
       window.removeEventListener("click", onDocumentClick, true);
@@ -173,7 +204,7 @@ declare global {
     ) {
       return;
     }
-    const topItems = scrapeSidebarTopItems(10);
+    const topItems = scrapeSidebarTopItems(SIDEBAR_TOP_LIMIT);
     const activeUnopened = topItems.filter(
       (item) =>
         item.isActive && item.chatId && !knownOpenChatIds.has(item.chatId),
@@ -182,10 +213,76 @@ declare global {
       void safeSendRuntimeMessage(
         {
           type: "castor:sidebarActiveChats",
-          chats: activeUnopened,
+          chats: topItems,
         },
         shutdownIsolatedRuntime,
       );
+    }
+  }
+
+  function sendSidebarDomSync(reason: "mutation" | "poll" | "initial"): boolean {
+    if (
+      typeof document === "undefined" ||
+      document.visibilityState === "hidden"
+    ) {
+      return false;
+    }
+    const chats = scrapeSidebarTopItems(SIDEBAR_TOP_LIMIT);
+    if (chats.length === 0) {
+      return false;
+    }
+    void safeSendRuntimeMessage(
+      {
+        type: "castor:sidebarDomSync",
+        chats,
+        reason,
+        timestamp: Date.now(),
+      },
+      shutdownIsolatedRuntime,
+    );
+    return true;
+  }
+
+  function scheduleSidebarMutationSync(): void {
+    if (sidebarDebounceTimer !== null) {
+      clearTimeout(sidebarDebounceTimer);
+    }
+    sidebarDebounceTimer = setTimeout(() => {
+      sidebarDebounceTimer = null;
+      sendSidebarDomSync("mutation");
+    }, SIDEBAR_DOM_DEBOUNCE_MS);
+  }
+
+  function ensureSidebarObserverAttached(): void {
+    if (typeof document === "undefined") {
+      return;
+    }
+    const target =
+      document.querySelector("conversations-list") ??
+      document.querySelector("side-navigation-content");
+    if (!target) {
+      if (sidebarObserver) {
+        sidebarObserver.disconnect();
+        sidebarObserver = null;
+        observedSidebarEl = null;
+      }
+      return;
+    }
+    if (target !== observedSidebarEl) {
+      sidebarObserver?.disconnect();
+      observedSidebarEl = target;
+      sidebarObserver = new MutationObserver(() => {
+        scheduleSidebarMutationSync();
+      });
+      sidebarObserver.observe(target, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        characterData: true,
+      });
+    }
+    if (!initialSidebarSyncSent && sendSidebarDomSync("initial")) {
+      initialSidebarSyncSent = true;
     }
   }
 
@@ -230,6 +327,7 @@ declare global {
       }
       if (parsed.isGemini && isGeminiChatRoute(parsed.route) && currentChatId) {
         emitSessionObserved("switched");
+        autoScroll?.forceScrollToBottom("route_change");
       }
       return;
     }
@@ -258,8 +356,17 @@ declare global {
       );
     },
     {
-      onDomActivity: checkRouteOrTitleChange,
+      onDomActivity: () => {
+        checkRouteOrTitleChange();
+        autoScroll?.notifyContentActivity();
+      },
       defaultInjector: injectAndSendPrompt,
+      onAutoContinueTriggered: () => {
+        autoScroll?.forceScrollToBottom("auto_continue");
+      },
+      onReconcileProgress: () => {
+        autoScroll?.scrollIfSticky("reconcile");
+      },
       onActiveTurnDetached: (context) => {
         void safeSendRuntimeMessage(
           {
@@ -271,6 +378,10 @@ declare global {
       },
     },
   );
+
+  autoScroll = new ChatAutoScrollController({
+    isStreaming: () => fsm.isBusy(),
+  });
 
   function isPageBusyForQueue(): boolean {
     return (
@@ -449,6 +560,43 @@ declare global {
     }
     fsm.handleNetworkEvent(detail);
   });
+
+  onSidebarNetworkEvent = (event: Event): void => {
+    if (typeof chrome === "undefined" || !chrome.runtime?.id) {
+      shutdownIsolatedRuntime();
+      return;
+    }
+    const detail = (event as CustomEvent<SidebarNetworkEventDetail | undefined>)
+      .detail;
+    if (!detail || !Array.isArray(detail.chats) || detail.chats.length === 0) {
+      return;
+    }
+    const accountIndex = parseGeminiUrl(window.location.href).accountIndex;
+    const chats: SidebarChatItem[] = detail.chats.map((item, idx) => ({
+      chatId: item.chatId,
+      title: item.title || `Chat ${item.chatId}`,
+      url: buildGeminiAppUrl({
+        chatId: item.chatId,
+        ...(accountIndex !== undefined ? { accountIndex } : {}),
+      }),
+      index: Number.isFinite(item.order) ? item.order : idx,
+      isActive: false,
+      ...(item.isPinned !== undefined ? { isPinned: item.isPinned } : {}),
+      ...(item.updatedAtMs !== undefined
+        ? { updatedAtMs: item.updatedAtMs }
+        : {}),
+    }));
+    void safeSendRuntimeMessage(
+      {
+        type: "castor:sidebarNetworkSync",
+        chats,
+        ...(detail.url ? { sourceUrl: detail.url } : {}),
+        timestamp: detail.timestamp || Date.now(),
+      },
+      shutdownIsolatedRuntime,
+    );
+  };
+  window.addEventListener(CASTOR_SIDEBAR_NETWORK_EVENT, onSidebarNetworkEvent);
 
   const SIDEBAR_AUX_BUTTON_LABEL_RE =
     /more|options|menu|delete|rename|pin|unpin|更多|选项|菜单|删除|重命名|置顶|固定/i;
@@ -694,6 +842,14 @@ declare global {
   window.addEventListener("beforeunload", onWindowBeforeUnload);
 
   fsm.start();
+  autoScroll.start();
+  if (
+    initialParsed.isGemini &&
+    isGeminiChatRoute(initialParsed.route) &&
+    initialParsed.chatId
+  ) {
+    autoScroll.forceScrollToBottom("initial_load");
+  }
   devmodeUi.mount();
   queueUi.mount();
   syncQueueFromBackground();
@@ -711,13 +867,17 @@ declare global {
     });
   }
 
+  ensureSidebarObserverAttached();
+
   window.addEventListener("popstate", () => {
     checkRouteOrTitleChange();
   });
   urlWatchTimer = setInterval(() => {
     checkRouteOrTitleChange();
+    ensureSidebarObserverAttached();
   }, 500);
   sidebarSenseTimer = setInterval(() => {
+    ensureSidebarObserverAttached();
     checkSidebarActiveChats();
   }, SIDEBAR_ACTIVE_POLL_MS);
   void fsm.reconcileAfterReloadIfNeeded(injectAndSendPrompt);
@@ -740,6 +900,7 @@ declare global {
           }
 
           case "castor:sendPrompt": {
+            autoScroll?.forceScrollToBottom("send_prompt");
             void fsm
               .dispatchPromptWithAck(message.prompt, injectAndSendPrompt)
               .then((result) => {
@@ -758,6 +919,7 @@ declare global {
               sendResponse(busyResponse);
               return false;
             }
+            autoScroll?.forceScrollToBottom("queued_prompt");
             void fsm
               .dispatchPromptWithAck(message.prompt, injectAndSendPrompt, {
                 preserveDraft: true,
@@ -855,7 +1017,9 @@ declare global {
           }
 
           case "castor:scrapeSidebarTop": {
-            const chats = scrapeSidebarTopItems(message.limit ?? 10);
+            const chats = scrapeSidebarTopItems(
+              message.limit ?? SIDEBAR_TOP_LIMIT,
+            );
             const response: ScrapeSidebarTopResponse = { chats };
             sendResponse(response);
             return false;

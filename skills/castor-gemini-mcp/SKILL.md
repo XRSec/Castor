@@ -67,7 +67,7 @@ All `castor_chat` and `castor_inspect` calls return:
 ## Auto-Continue & Policy Rules
 
 - **Policy auto-approval (`policy.json`):** Castor evaluates Gemini Web MCP tool confirmation prompts through `policy.json` (hot-reloaded on file change). Tools matching `allow` rules (such as read-only `*search*`, `*list*`, `*get*`, `*read*`, `*find*`, `*query*`, `*fetch*`, `*inspect*`, `*grep*`, `cat`, `dir`, `*codemode*`) are approved automatically and logged in `auto_approved_tools`. Destructive patterns (`*drop*`) are denied (`deny`), and mutating/shell patterns (`*delete*`, `*write*`, `*edit*`, `*exec*`, `*shell*`, `*bash*`, `run*`, `*update*`, `*create*`) or unmatched tools pause with `needs_human_approval`.
-- **Automatic `"继续"` continuation (up to 5 rounds):** When Gemini hits its web tool-call limit mid-turn and asks the user to reply `"继续"`, Castor automatically submits `"继续"` up to 5 consecutive rounds within the same turn cycle.
+- **Automatic `"继续"` continuation (up to 5 rounds, hardened):** When Gemini hits its web tool-call limit mid-turn and asks the user to reply `"继续"`, Castor scans the last 5 meaningful non-thought lines (excluding `<model-thoughts>` containers and handling quoted/bare-verb Chinese and English variants, post-reload reconciliation recovery, and transient dispatch retries) and automatically submits `"继续"` up to 5 consecutive rounds within the same turn cycle. Auto-continue strictly takes priority over the browser message queue.
 - **Do not inject manual `"继续"` prematurely:** Wait until `castor_chat` or `castor_inspect` returns `status: "completed"`. Only send a follow-up `castor_chat({ chat_id, prompt: "继续" })` if the final completed response still ends with a request to continue after exhausting the 5-round auto-continue cap.
 
 ## Quick Setup & Troubleshooting
@@ -87,7 +87,7 @@ Build the workspace once (`pnpm install && pnpm build`), then register `castor-g
   }
 }
 ```
-Optional flags/env: `--account <n>` (`CASTOR_ACCOUNT_INDEX`), `--policy <path>` (`CASTOR_POLICY_PATH`), `--history <path>` (`CASTOR_HISTORY_PATH`), `--host` / `--port` (`CASTOR_WS_HOST`, `CASTOR_WS_PORT`, default `127.0.0.1:18960`). If port `18960` is already owned by another Castor daemon, additional `castor-mcp` processes automatically attach as WS proxy clients.
+Optional flags/env: `--account <n>` (`CASTOR_ACCOUNT_INDEX`), `--policy <path>` (`CASTOR_POLICY_PATH`), `--history <path>` (`CASTOR_HISTORY_PATH`), `--queue-path <path>` (`CASTOR_QUEUE_PATH`), `--host` / `--port` (`CASTOR_WS_HOST`, `CASTOR_WS_PORT`, default `127.0.0.1:18960`). If port `18960` is already owned by another Castor daemon, additional `castor-mcp` processes automatically attach as WS proxy clients.
 
 **Streamable HTTP / SSE transport (shared persistent daemon on port `18961`):**
 Start the persistent HTTP MCP daemon from the Castor repo root (recommended for daily use):
@@ -105,10 +105,11 @@ Endpoints exposed:
 - Legacy SSE: `http://127.0.0.1:18961/sse` (POST `/messages`)
 - Health check: `GET http://127.0.0.1:18961/health`
 
-### Tab Orchestration & Cross-Device Sync Notes
+### Tab Orchestration, Message Queue & Cross-Device Sync Notes
 
-- **Unified Tab Pool:** Castor manages both human and MCP Gemini tabs (`1-Chat-1-Tab` isolation, `chrome.storage.session` persistence, busy-demote / idle-promote switching, 5-tab background LRU cap with elastic overload + 5-min TTL alarm GC, and single-retry auto-respawn if an active tab closes mid-turn).
-- **Cross-Device Sync Sentinel:** Window focus (`15s` cooldown) and `90s` sidebar checks sync mobile/other-device chats and auto-reload stale open tabs when the prompt draft is empty; still prefer `force_refresh: true` in `castor_inspect` whenever you explicitly need the very latest mobile turns.
+- **Unified Tab Pool:** Castor manages both human and MCP Gemini tabs (`1-Chat-1-Tab` isolation, `chrome.storage.session` persistence, busy-demote / idle-promote switching, 5-tab background LRU cap with elastic overload + 5-min TTL alarm GC, queue-protected tab exemption, and single-retry auto-respawn if an active tab closes mid-turn). Unfocused/background tabs use hardened paste+`InputEvent` injection and `MutationObserver` send-button detection.
+- **Persistent Web Message Queue:** Queued prompts created in Gemini Web's composer-docked Shadow DOM bar are persisted authoritatively in `.castor-queues.json` (with offline `chrome.storage.local` cache), restored across reloads/tab switches, and drained silently once idle (strictly after any auto-continue rounds complete, preserving unsent drafts and never colliding with in-flight MCP `castor_chat`).
+- **Dual-Source Cross-Device Session Sensing (`SessionChangeWatcher`):** Combines read-only `batchexecute` sidebar network parsing (with timestamp & partition metadata, 2MB cap) and a 1200ms debounced sidebar `MutationObserver` + multi-tab fallback sentinel (top 30 items, separate `Pinned` / `Recent` baselines in `chrome.storage.session`). Changed idle open tabs auto-reload safely when draft-free and queue-free; changed unopened sessions auto-open in the background under 4 anti-thrash guardrails (5-min manual-close suppression, 2-min intentional-close anti-bounce, 60s per-chat cooldown, max 2 opens per cycle). Still prefer `force_refresh: true` in `castor_inspect` whenever you explicitly need the very latest mobile turns on demand.
 
 ### CLI Diagnostics
 
@@ -119,6 +120,7 @@ pnpm castor:cli inspect <chatId> --wait 30
 pnpm castor:cli history --limit 20
 pnpm castor:cli dump-dom [--chat <id>] [--url <url>]
 pnpm castor:cli eval-policy <serverName> <toolName> [rawText]
+pnpm castor:cli reload-ext [--delay <ms>]
 ```
 
 ### Common Failure Recovery

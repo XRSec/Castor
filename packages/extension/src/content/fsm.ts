@@ -74,6 +74,8 @@ export interface TurnFsmControllerOptions {
   onDomActivity?: () => void;
   defaultInjector?: PromptInjector;
   onActiveTurnDetached?: (context: DetachedTurnContext) => void;
+  onAutoContinueTriggered?: () => void;
+  onReconcileProgress?: (phase: "started" | "progress" | "completed") => void;
 }
 
 interface WatchdogPersistedState {
@@ -346,6 +348,10 @@ export class TurnFsmController {
   private readonly onStateChange: TurnStateListener;
   private readonly onDomActivity?: () => void;
   private readonly onActiveTurnDetached?: (context: DetachedTurnContext) => void;
+  private readonly onAutoContinueTriggered?: () => void;
+  private readonly onReconcileProgress?: (
+    phase: "started" | "progress" | "completed",
+  ) => void;
 
   constructor(
     onStateChange: TurnStateListener,
@@ -357,10 +363,15 @@ export class TurnFsmController {
       this.onDomActivity = onDomActivityOrOptions;
       this.defaultInjector = options?.defaultInjector;
       this.onActiveTurnDetached = options?.onActiveTurnDetached;
+      this.onAutoContinueTriggered = options?.onAutoContinueTriggered;
+      this.onReconcileProgress = options?.onReconcileProgress;
     } else if (onDomActivityOrOptions) {
       this.onDomActivity = onDomActivityOrOptions.onDomActivity;
       this.defaultInjector = onDomActivityOrOptions.defaultInjector;
       this.onActiveTurnDetached = onDomActivityOrOptions.onActiveTurnDetached;
+      this.onAutoContinueTriggered =
+        onDomActivityOrOptions.onAutoContinueTriggered;
+      this.onReconcileProgress = onDomActivityOrOptions.onReconcileProgress;
     }
   }
 
@@ -1002,47 +1013,110 @@ export class TurnFsmController {
 
     const deadline = Date.now() + hydrationTimeoutMs;
     let editorReadySince: number | null = null;
+    this.onReconcileProgress?.("started");
 
-    while (Date.now() <= deadline) {
-      if (params.gen !== this.dispatchGeneration || !this.turnActive) {
-        return;
-      }
-
-      if (this.hasStrongActiveDomSignal()) {
-        this.sawActivePhase = true;
-        this.evaluateTick();
-        return;
-      }
-
-      const responseCount = queryAllProbe("modelResponses").count;
-      if (responseCount >= params.turnCountBefore + 1) {
-        // Response snapshot loaded! Check if it's still active or ready for Markdown extraction.
-        const barDeadline = Date.now() + actionBarWaitMs;
-        while (Date.now() <= barDeadline) {
-          if (params.gen !== this.dispatchGeneration || !this.turnActive) {
-            return;
-          }
-          if (this.hasStrongActiveDomSignal()) {
-            // Turn is actively streaming or awaiting tool/approval after reload/detach.
-            this.sawActivePhase = true;
-            this.evaluateTick();
-            return;
-          }
-          if (isLatestResponseActionBarOrFooterReady()) {
-            break;
-          }
-          await sleep(pollIntervalMs);
-        }
-
+    try {
+      while (Date.now() <= deadline) {
         if (params.gen !== this.dispatchGeneration || !this.turnActive) {
           return;
         }
+
         if (this.hasStrongActiveDomSignal()) {
+          this.onReconcileProgress?.("progress");
           this.sawActivePhase = true;
           this.evaluateTick();
           return;
         }
 
+        const responseCount = queryAllProbe("modelResponses").count;
+        if (responseCount >= params.turnCountBefore + 1) {
+          this.onReconcileProgress?.("progress");
+          // Response snapshot loaded! Check if it's still active or ready for Markdown extraction.
+          const barDeadline = Date.now() + actionBarWaitMs;
+          while (Date.now() <= barDeadline) {
+            if (params.gen !== this.dispatchGeneration || !this.turnActive) {
+              return;
+            }
+            if (this.hasStrongActiveDomSignal()) {
+              // Turn is actively streaming or awaiting tool/approval after reload/detach.
+              this.onReconcileProgress?.("progress");
+              this.sawActivePhase = true;
+              this.evaluateTick();
+              return;
+            }
+            if (isLatestResponseActionBarOrFooterReady()) {
+              break;
+            }
+            await sleep(pollIntervalMs);
+          }
+
+          if (params.gen !== this.dispatchGeneration || !this.turnActive) {
+            return;
+          }
+          if (this.hasStrongActiveDomSignal()) {
+            this.onReconcileProgress?.("progress");
+            this.sawActivePhase = true;
+            this.evaluateTick();
+            return;
+          }
+
+          const extracted = await extractLatestMarkdown();
+          if (params.gen !== this.dispatchGeneration || !this.turnActive) {
+            return;
+          }
+          if (
+            await this.tryAutoContinueAfterReconcile(
+              extracted.markdown,
+              params.injector,
+            )
+          ) {
+            return;
+          }
+          this.extractedMarkdown = extracted.markdown;
+          this.turnActive = false;
+          this.sawActivePhase = false;
+          this.actionBarStableSince = null;
+          this.pendingApproval = undefined;
+          this.error = undefined;
+          this.transitionTo(TurnState.IDLE);
+          return;
+        }
+
+        const editorReady = Boolean(
+          queryProbe("inputEditor", document, { visibleOnly: true }).element,
+        );
+        const userQueryCount = queryAllProbe("userQueries").count;
+        const historyLikelyLoaded =
+          params.turnCountBefore === 0 ||
+          responseCount >= params.turnCountBefore ||
+          userQueryCount >= params.userQueryCountBefore;
+
+        if (editorReady && historyLikelyLoaded) {
+          if (editorReadySince === null) {
+            editorReadySince = Date.now();
+          }
+          if (Date.now() - editorReadySince >= settleMs) {
+            break;
+          }
+        }
+
+        await sleep(pollIntervalMs);
+      }
+
+      if (params.gen !== this.dispatchGeneration || !this.turnActive) {
+        return;
+      }
+
+      if (this.hasStrongActiveDomSignal()) {
+        this.onReconcileProgress?.("progress");
+        this.sawActivePhase = true;
+        this.evaluateTick();
+        return;
+      }
+
+      const finalResponses = queryAllProbe("modelResponses").count;
+      if (finalResponses >= params.turnCountBefore + 1) {
+        this.onReconcileProgress?.("progress");
         const extracted = await extractLatestMarkdown();
         if (params.gen !== this.dispatchGeneration || !this.turnActive) {
           return;
@@ -1065,91 +1139,39 @@ export class TurnFsmController {
         return;
       }
 
-      const editorReady = Boolean(
-        queryProbe("inputEditor", document, { visibleOnly: true }).element,
-      );
-      const userQueryCount = queryAllProbe("userQueries").count;
-      const historyLikelyLoaded =
-        params.turnCountBefore === 0 ||
-        responseCount >= params.turnCountBefore ||
-        userQueryCount >= params.userQueryCountBefore;
-
-      if (editorReady && historyLikelyLoaded) {
-        if (editorReadySince === null) {
-          editorReadySince = Date.now();
+      if (params.allowResend && params.injector && params.prompt !== undefined) {
+        const finalUserQueries = queryAllProbe("userQueries").count;
+        if (finalUserQueries <= params.userQueryCountBefore) {
+          // Even the user prompt never persisted on server; resend idempotently once.
+          await this.dispatchPromptWithAck(params.prompt, params.injector, {
+            preserveReloadAttempted: true,
+            reconciledAfterReload: true,
+            autoApprovedTools: params.autoApprovedTools,
+            baselineTurnCount: params.turnCountBefore,
+            baselineUserQueryCount: params.userQueryCountBefore,
+          });
+          return;
         }
-        if (Date.now() - editorReadySince >= settleMs) {
-          break;
-        }
-      }
 
-      await sleep(pollIntervalMs);
-    }
-
-    if (params.gen !== this.dispatchGeneration || !this.turnActive) {
-      return;
-    }
-
-    if (this.hasStrongActiveDomSignal()) {
-      this.sawActivePhase = true;
-      this.evaluateTick();
-      return;
-    }
-
-    const finalResponses = queryAllProbe("modelResponses").count;
-    if (finalResponses >= params.turnCountBefore + 1) {
-      const extracted = await extractLatestMarkdown();
-      if (params.gen !== this.dispatchGeneration || !this.turnActive) {
+        // Prompt persisted in history, but model response is missing; fail cleanly without duplicating prompt.
+        this.turnActive = false;
+        this.sawActivePhase = false;
+        this.error =
+          "Prompt persisted in chat history after reload without a model response";
+        this.transitionTo(TurnState.ERROR);
         return;
       }
-      if (
-        await this.tryAutoContinueAfterReconcile(
-          extracted.markdown,
-          params.injector,
-        )
-      ) {
-        return;
-      }
-      this.extractedMarkdown = extracted.markdown;
+
+      // Detached reconciliation never resends the prompt.
       this.turnActive = false;
       this.sawActivePhase = false;
       this.actionBarStableSince = null;
       this.pendingApproval = undefined;
-      this.error = undefined;
-      this.transitionTo(TurnState.IDLE);
-      return;
-    }
-
-    if (params.allowResend && params.injector && params.prompt !== undefined) {
-      const finalUserQueries = queryAllProbe("userQueries").count;
-      if (finalUserQueries <= params.userQueryCountBefore) {
-        // Even the user prompt never persisted on server; resend idempotently once.
-        await this.dispatchPromptWithAck(params.prompt, params.injector, {
-          preserveReloadAttempted: true,
-          reconciledAfterReload: true,
-          autoApprovedTools: params.autoApprovedTools,
-          baselineTurnCount: params.turnCountBefore,
-          baselineUserQueryCount: params.userQueryCountBefore,
-        });
-        return;
-      }
-
-      // Prompt persisted in history, but model response is missing; fail cleanly without duplicating prompt.
-      this.turnActive = false;
-      this.sawActivePhase = false;
-      this.error =
-        "Prompt persisted in chat history after reload without a model response";
+      this.error = `Detached turn for chat ${params.chatId} did not produce a new response`;
       this.transitionTo(TurnState.ERROR);
-      return;
+    } finally {
+      this.onReconcileProgress?.("completed");
     }
-
-    // Detached reconciliation never resends the prompt.
-    this.turnActive = false;
-    this.sawActivePhase = false;
-    this.actionBarStableSince = null;
-    this.pendingApproval = undefined;
-    this.error = `Detached turn for chat ${params.chatId} did not produce a new response`;
-    this.transitionTo(TurnState.ERROR);
   }
 
   private async tryAutoContinueAfterReconcile(
@@ -1175,6 +1197,7 @@ export class TurnFsmController {
     console.log(
       `[Castor][FSM] Auto-continue triggered (${this.autoContinueCount}/${MAX_AUTO_CONTINUE_ROUNDS})`,
     );
+    this.onAutoContinueTriggered?.();
     try {
       await this.dispatchPromptWithAck(AUTO_CONTINUE_PROMPT, injector, {
         isAutoContinue: true,
@@ -1924,6 +1947,7 @@ export class TurnFsmController {
             console.log(
               `[Castor][FSM] Auto-continue triggered (${this.autoContinueCount}/${MAX_AUTO_CONTINUE_ROUNDS})`,
             );
+            this.onAutoContinueTriggered?.();
             void this.dispatchPromptWithAck(AUTO_CONTINUE_PROMPT, injector, {
               isAutoContinue: true,
               preserveDraft: true,

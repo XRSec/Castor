@@ -12,6 +12,7 @@ import type {
 export const CASTOR_ARM_CLIPBOARD_EVENT = "castor:arm-clipboard";
 export const CASTOR_CLIPBOARD_CAPTURED_EVENT = "castor:clipboard-captured";
 export const CASTOR_NETWORK_EVENT = "castor:network-event";
+export const CASTOR_SIDEBAR_NETWORK_EVENT = "castor:sidebar-network-event";
 export const CASTOR_ALLOW_UNLOAD_EVENT = "castor:allow-unload";
 
 export type StreamNetworkPhase =
@@ -53,6 +54,23 @@ export interface SidebarChatItem {
   url: string;
   index: number;
   isActive: boolean;
+  isPinned?: boolean;
+  updatedAtMs?: number;
+}
+
+export interface SidebarNetworkChatItem {
+  chatId: string;
+  title: string;
+  order: number;
+  updatedAtMs?: number;
+  isPinned?: boolean;
+}
+
+export interface SidebarNetworkEventDetail {
+  transport: "fetch" | "xhr";
+  url: string;
+  chats: SidebarNetworkChatItem[];
+  timestamp: number;
 }
 
 export type QueuedMessageStatus = "pending" | "dispatching";
@@ -135,6 +153,18 @@ export type ContentToBgMessage =
     }
   | { type: "castor:getOpenChats" }
   | { type: "castor:sidebarActiveChats"; chats: SidebarChatItem[] }
+  | {
+      type: "castor:sidebarNetworkSync";
+      chats: SidebarChatItem[];
+      sourceUrl?: string;
+      timestamp: number;
+    }
+  | {
+      type: "castor:sidebarDomSync";
+      chats: SidebarChatItem[];
+      reason: "mutation" | "poll" | "initial";
+      timestamp: number;
+    }
   | { type: "castor:queueGet"; chatId?: string }
   | { type: "castor:queueEnqueue"; chatId?: string; text: string }
   | { type: "castor:queueRemove"; chatId?: string; itemId: string }

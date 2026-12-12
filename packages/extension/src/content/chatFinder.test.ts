@@ -6,6 +6,7 @@ import {
   decodeBardVeChatId,
   extractChatIdFromElement,
   extractSidebarItemInfo,
+  isSidebarItemPinned,
   scrapeSearchResults,
   scrapeSidebarChats,
   scrapeSidebarTopItems,
@@ -567,12 +568,192 @@ async function testOrderDedupeAndSearchHardening(
   assertEqual(searchRes[0]!.chatId, "9988776655443322", "Search result chatId");
 }
 
+async function testPinnedDetectionAndDefaultLimit30(
+  harness: ReturnType<typeof installDomHarness>,
+): Promise<void> {
+  const body = harness.resetBody();
+  harness.setHref("https://gemini.google.com/app");
+
+  // 1. push_pin fonticon
+  const pushPinItem = new MockElement("gem-nav-list-item", "", {
+    attrs: { "data-chat-id": "1111111111111111" },
+  });
+  pushPinItem.appendChild(new MockElement("span", "Pinned via push_pin"));
+  pushPinItem.appendChild(
+    new MockElement("mat-icon", "", { attrs: { fonticon: "push_pin" } }),
+  );
+  assertEqual(
+    isSidebarItemPinned(pushPinItem as unknown as Element),
+    true,
+    "Should detect mat-icon[fonticon='push_pin']",
+  );
+
+  // 2. keep fonticon
+  const keepItem = new MockElement("gem-nav-list-item", "", {
+    attrs: { "data-chat-id": "2222222222222222" },
+  });
+  keepItem.appendChild(new MockElement("span", "Pinned via keep"));
+  keepItem.appendChild(
+    new MockElement("mat-icon", "", { attrs: { fonticon: "keep" } }),
+  );
+  assertEqual(
+    isSidebarItemPinned(keepItem as unknown as Element),
+    true,
+    "Should detect mat-icon[fonticon='keep']",
+  );
+
+  // 3. data-mat-icon-name
+  const matIconNameItem = new MockElement("gem-nav-list-item", "", {
+    attrs: { "data-chat-id": "3333333333333333" },
+  });
+  matIconNameItem.appendChild(
+    new MockElement("mat-icon", "", {
+      attrs: { "data-mat-icon-name": "keep_pin_outline" },
+    }),
+  );
+  assertEqual(
+    isSidebarItemPinned(matIconNameItem as unknown as Element),
+    true,
+    "Should detect data-mat-icon-name containing pin/keep",
+  );
+
+  // 4. data-test-id and data-pinned="true"
+  const testIdItem = new MockElement("gem-nav-list-item", "", {
+    attrs: { "data-chat-id": "4444444444444444" },
+  });
+  testIdItem.appendChild(
+    new MockElement("span", "", { attrs: { "data-test-id": "pin-badge" } }),
+  );
+  assertEqual(
+    isSidebarItemPinned(testIdItem as unknown as Element),
+    true,
+    "Should detect data-test-id containing pin",
+  );
+
+  // 5. Pinned container ancestor
+  const pinnedSection = new MockElement("div", "", {
+    attrs: { "data-test-id": "pinned-conversations-section" },
+  });
+  const sectionChild = new MockElement("gem-nav-list-item", "", {
+    attrs: { "data-chat-id": "5555555555555555" },
+  });
+  sectionChild.appendChild(new MockElement("span", "Inside Pinned Section"));
+  pinnedSection.appendChild(sectionChild);
+  body.appendChild(pinnedSection);
+  assertEqual(
+    isSidebarItemPinned(sectionChild as unknown as Element),
+    true,
+    "Should detect pinned container ancestor",
+  );
+
+  // 6. aria-label / mattooltip (pinned / 置顶 / 固定)
+  const ariaItem = new MockElement("gem-nav-list-item", "", {
+    attrs: {
+      "data-chat-id": "6666666666666666",
+      "aria-label": "Pinned conversation",
+    },
+  });
+  assertEqual(
+    isSidebarItemPinned(ariaItem as unknown as Element),
+    true,
+    "Should detect item aria-label containing pinned",
+  );
+
+  const zhBadgeItem = new MockElement("gem-nav-list-item", "", {
+    attrs: { "data-chat-id": "7777777777777777" },
+  });
+  zhBadgeItem.appendChild(
+    new MockElement("span", "", { attrs: { mattooltip: "置顶" } }),
+  );
+  assertEqual(
+    isSidebarItemPinned(zhBadgeItem as unknown as Element),
+    true,
+    "Should detect mattooltip='置顶'",
+  );
+
+  // 7. Non-pinned item, action menu button false-positive guard, spinner guard, hidden guard
+  const normalItem = new MockElement("gem-nav-list-item", "", {
+    attrs: { "data-chat-id": "8888888888888888" },
+  });
+  normalItem.appendChild(new MockElement("span", "Normal Recent Chat"));
+  normalItem.appendChild(
+    new MockElement("mat-progress-spinner", "", {
+      attrs: { "data-test-id": "loading-content-spinner" },
+    }),
+  );
+  const actionsBtn = new MockElement("button", "", {
+    attrs: {
+      "data-test-id": "actions-menu-button",
+      "aria-label": "More options",
+    },
+  });
+  actionsBtn.appendChild(
+    new MockElement("mat-icon", "", { attrs: { fonticon: "push_pin" } }),
+  );
+  normalItem.appendChild(actionsBtn);
+  const hiddenPin = new MockElement("mat-icon", "", {
+    attrs: { fonticon: "push_pin", style: "display: none" },
+  });
+  normalItem.appendChild(hiddenPin);
+  assertEqual(
+    isSidebarItemPinned(normalItem as unknown as Element),
+    false,
+    "Must NOT false-positive on action menu, spinner, or hidden pin icon",
+  );
+
+  // 8. Scrape 21 items (9 pinned + 12 recent) with default limit 30
+  const listBody = harness.resetBody();
+  const convList = new MockElement("conversations-list");
+  const pinnedGroup = new MockElement("div", "", {
+    attrs: { class: "pinned-section" },
+  });
+  for (let i = 0; i < 9; i += 1) {
+    const id = `aa0000000000000${i}`;
+    const item = new MockElement("gem-nav-list-item", "", {
+      attrs: { "data-chat-id": id },
+    });
+    item.appendChild(new MockElement("span", `Pinned ${i}`));
+    if (i % 2 === 0) {
+      item.appendChild(
+        new MockElement("mat-icon", "", { attrs: { fonticon: "push_pin" } }),
+      );
+    }
+    pinnedGroup.appendChild(item);
+  }
+  convList.appendChild(pinnedGroup);
+
+  for (let i = 0; i < 12; i += 1) {
+    const hexSuffix = i.toString(16).padStart(2, "0");
+    const id = `bb000000000000${hexSuffix}`;
+    const item = new MockElement("gem-nav-list-item", "", {
+      attrs: { "data-chat-id": id },
+    });
+    item.appendChild(new MockElement("span", `Recent ${i}`));
+    convList.appendChild(item);
+  }
+  listBody.appendChild(convList);
+
+  const scraped = scrapeSidebarTopItems();
+  assertEqual(
+    scraped.length,
+    21,
+    "Default scrapeSidebarTopItems() limit (30) should return all 21 items",
+  );
+  for (let i = 0; i < 9; i += 1) {
+    assertEqual(scraped[i]!.isPinned, true, `Item ${i} should be pinned`);
+  }
+  for (let i = 9; i < 21; i += 1) {
+    assertEqual(scraped[i]!.isPinned, false, `Item ${i} should not be pinned`);
+  }
+}
+
 async function run(): Promise<void> {
   const harness = installDomHarness();
   testDecodeBardVeChatId();
   testSignOutLinkExclusionAndFallback(harness);
   testExtractSidebarItemInfoVariants(harness);
   await testOrderDedupeAndSearchHardening(harness);
+  await testPinnedDetectionAndDefaultLimit30(harness);
 }
 
 run()

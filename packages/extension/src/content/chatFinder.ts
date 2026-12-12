@@ -20,6 +20,7 @@ export interface ExtractedSidebarItemInfo {
   url?: string;
   isNewChat: boolean;
   isActive: boolean;
+  isPinned?: boolean;
 }
 
 const BARD_VE_KEY_PAYLOAD_RE =
@@ -370,19 +371,19 @@ function isIndicatorElementVisible(node: Element): boolean {
   if (typeof node.closest === "function" && node.closest("[hidden]")) {
     return false;
   }
-  if (
-    node.isConnected &&
-    typeof window !== "undefined" &&
-    typeof window.getComputedStyle === "function"
-  ) {
-    return isVisibleElement(node);
-  }
   const styleAttr = (node.getAttribute("style") ?? "").toLowerCase();
   if (
     /display\s*:\s*none/.test(styleAttr) ||
     /visibility\s*:\s*hidden/.test(styleAttr)
   ) {
     return false;
+  }
+  if (
+    node.isConnected &&
+    typeof window !== "undefined" &&
+    typeof window.getComputedStyle === "function"
+  ) {
+    return isVisibleElement(node);
   }
   return true;
 }
@@ -433,6 +434,139 @@ export function isSidebarItemActive(el: Element): boolean {
     }
   }
   return false;
+}
+
+const PIN_TOKEN_RE = /(?:^|[^a-z])pin(?:ned)?(?:[^a-z]|$)/i;
+const PIN_ICON_NAME_RE = /(?:^|[^a-z])(?:pin(?:ned)?|keep)(?:[^a-z]|$)/i;
+const PINNED_LABEL_RE = /(?:^|[^a-z])pinned(?:[^a-z]|$)|置顶|固定/i;
+const PIN_BADGE_LABEL_RE = /(?:^|[^a-z])pin(?:ned)?(?:[^a-z]|$)|置顶|固定/i;
+const PIN_ACTION_MENU_LABEL_RE = /more|options|menu|更多|选项|菜单/i;
+
+function getElementClassString(el: Element): string {
+  return (
+    el.getAttribute("class") ??
+    (typeof (el as { className?: unknown }).className === "string"
+      ? (el as { className: string }).className
+      : "")
+  );
+}
+
+function isPinActionMenuElement(node: Element): boolean {
+  const tag = node.tagName.toUpperCase();
+  if (tag === "CONVERSATION-ACTIONS-ICON" || tag === "CONVERSATION-ACTION-MENU") {
+    return true;
+  }
+  const testId = node.getAttribute("data-test-id") ?? "";
+  if (testId === "actions-menu-button" || /action.*menu|menu.*button/i.test(testId)) {
+    return true;
+  }
+  const role = node.getAttribute("role");
+  if (role === "menu" || role === "menuitem" || node.getAttribute("aria-haspopup") === "menu") {
+    return true;
+  }
+  const classes = getElementClassString(node).split(/\s+/);
+  if (classes.includes("menu-button") || classes.includes("action-menu")) {
+    return true;
+  }
+  if (tag === "BUTTON") {
+    const label = `${node.getAttribute("aria-label") ?? ""} ${node.getAttribute("mattooltip") ?? ""} ${node.getAttribute("title") ?? ""}`;
+    if (PIN_ACTION_MENU_LABEL_RE.test(label)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasPinnedSectionAncestor(el: Element): boolean {
+  let cur = el.parentElement;
+  while (cur) {
+    const tag = cur.tagName.toUpperCase();
+    if (tag === "BODY" || tag === "HTML") {
+      break;
+    }
+    const testId = cur.getAttribute("data-test-id") ?? "";
+    const cls = getElementClassString(cur);
+    const aria = cur.getAttribute("aria-label") ?? "";
+    if (
+      PINNED_LABEL_RE.test(testId) ||
+      PINNED_LABEL_RE.test(cls) ||
+      PINNED_LABEL_RE.test(aria)
+    ) {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function isVisiblePinNode(node: Element, isRoot: boolean): boolean {
+  if (node.getAttribute("data-pinned") === "true") {
+    return true;
+  }
+  const fontIcon = (node.getAttribute("fonticon") ?? "").trim().toLowerCase();
+  if (fontIcon === "push_pin" || fontIcon === "keep") {
+    return true;
+  }
+  const matIconName = node.getAttribute("data-mat-icon-name") ?? "";
+  if (PIN_ICON_NAME_RE.test(matIconName)) {
+    return true;
+  }
+  if (node.tagName.toUpperCase() === "MAT-ICON") {
+    const iconText = (node.textContent ?? "").trim().toLowerCase();
+    if (iconText === "push_pin" || iconText === "keep") {
+      return true;
+    }
+  }
+  const testId = node.getAttribute("data-test-id") ?? "";
+  if (testId && PIN_TOKEN_RE.test(testId)) {
+    return true;
+  }
+  const cls = getElementClassString(node);
+  const labelText = `${node.getAttribute("aria-label") ?? ""} ${node.getAttribute("mattooltip") ?? ""} ${node.getAttribute("title") ?? ""}`;
+  if (PINNED_LABEL_RE.test(labelText)) {
+    return true;
+  }
+  const looksLikeBadge =
+    !isRoot &&
+    (node.tagName.toUpperCase() === "MAT-ICON" ||
+      /\b(?:badge|pin|icon)\b/i.test(cls));
+  if (looksLikeBadge && PIN_BADGE_LABEL_RE.test(labelText)) {
+    return true;
+  }
+  return false;
+}
+
+function hasVisiblePinDescendant(node: Element, isRoot: boolean): boolean {
+  if (!isRoot && isPinActionMenuElement(node)) {
+    return false;
+  }
+  if (!isIndicatorElementVisible(node)) {
+    return false;
+  }
+  if (isVisiblePinNode(node, isRoot)) {
+    return true;
+  }
+  const children = (node as { children?: ArrayLike<Element> }).children;
+  if (!children) {
+    return false;
+  }
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
+    if (child && hasVisiblePinDescendant(child, false)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isSidebarItemPinned(el: Element): boolean {
+  if (!isIndicatorElementVisible(el)) {
+    return false;
+  }
+  if (hasPinnedSectionAncestor(el)) {
+    return true;
+  }
+  return hasVisiblePinDescendant(el, true);
 }
 
 function isNoiseElement(el: Element): boolean {
@@ -627,6 +761,7 @@ export function extractSidebarItemInfo(
   }
 
   const isActive = isSidebarItemActive(el);
+  const isPinned = isSidebarItemPinned(el);
 
   return {
     ...(chatId !== undefined ? { chatId } : {}),
@@ -634,6 +769,7 @@ export function extractSidebarItemInfo(
     ...(url !== undefined ? { url } : {}),
     isNewChat,
     isActive,
+    isPinned,
   };
 }
 
@@ -661,6 +797,7 @@ function collectSidebarTopItemsFromElements(
       url: info.url ?? buildGeminiAppUrl({ chatId: info.chatId }),
       index: items.length,
       isActive: info.isActive,
+      ...(info.isPinned !== undefined ? { isPinned: info.isPinned } : {}),
     });
 
     if (items.length >= limit) {
@@ -671,7 +808,7 @@ function collectSidebarTopItemsFromElements(
   return items;
 }
 
-export function scrapeSidebarTopItems(limit = 10): SidebarChatItem[] {
+export function scrapeSidebarTopItems(limit = 30): SidebarChatItem[] {
   if (limit <= 0) {
     return [];
   }

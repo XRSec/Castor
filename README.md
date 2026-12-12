@@ -22,15 +22,16 @@ Castor 通过 **Chrome MV3 扩展** 与 **本地 Node Daemon**，将已登录的
 | @castor/server (Leader Daemon, ws://127.0.0.1:18960)              |
 |  - 暴露 MCP Tools: castor_chat / castor_inspect / castor_find_chats |
 |  - 策略引擎: policy.json (mtime 热重载) -> allow / ask / deny      |
-|  - 会话索引: <repo_root>/.castor-chats.json (模块路径锚定)          |
+|  - 持久化存储: .castor-chats.json / .castor-queues.json (路径锚定)  |
 +---------------------------------+---------------------------------+
                                   | WebSocket (127.0.0.1:18960)
                                   v
 +-------------------------------------------------------------------+
 | Chrome MV3 扩展 (packages/extension/dist)                          |
 |  - Unified Tab Orchestrator: 人工+MCP 全量接管、5 标签页 LRU+5m GC  |
-|  - Cross-Device Sync Sentinel: 窗口聚焦(15s冷却)+90s侧边栏同步     |
-|  - Prompt 注入、状态机、自动"继续"(最多5轮)、复制拦截提取 Markdown   |
+|  - 持久化消息队列: 后端权威队列 + 输入框上方停靠 UI + 自动顺序发送  |
+|  - 双源跨端会话感知: batchexecute 只读拦截 + 侧边栏分区哨兵 + 防抖  |
+|  - 后台无焦点注入、状态机、自动"继续"(最多5轮)、复制拦截提取 MD     |
 +---------------------------------+---------------------------------+
                                   | DOM / Clipboard / Debugger Click
                                   v
@@ -122,11 +123,11 @@ pnpm castor:cli chat "Hello Gemini" --timeout 90
 - 无论通过 `pnpm start:http`、`pnpm start` 还是客户端 stdio 拉起，**首个进程**会作为 **Leader Daemon** 绑定 `ws://127.0.0.1:18960`（`LocalDaemonBridge`），独占持有来自 Chrome 扩展的 WebSocket 连接。
 - 后续启动的其他 MCP 客户端或 `castor:cli` 遇到 `18960` 端口已占用（`EADDRINUSE`）时，会自动降级为 **Proxy 模式**（`WsProxyBridge`）连入 `127.0.0.1:18960`，透明复用同一浏览器扩展会话，无需人工切换配置。
 
-### 3. 唯一 `.castor-chats.json` 落盘锚定
+### 3. 唯一 `.castor-chats.json` 与 `.castor-queues.json` 落盘锚定
 
-`@castor/server` 默认通过模块自身路径（`import.meta.url`）将 `policy.json` 解析到仓库根目录 `<repo_root>/policy.json`（与调用进程的工作目录 `cwd` 无关），并将会话索引文件 `.castor-chats.json` 锚定在 `policy.json` 同级的 `<repo_root>/.castor-chats.json`（除非显式传入 `--history` 或 `CASTOR_HISTORY_PATH`）。
+`@castor/server` 默认通过模块自身路径（`import.meta.url`）将 `policy.json` 解析到仓库根目录 `<repo_root>/policy.json`（与调用进程的工作目录 `cwd` 无关），并将会话索引 `.castor-chats.json` 与消息队列 `.castor-queues.json` 锚定在 `policy.json` 同级目录（除非显式传入 `--history` / `CASTOR_HISTORY_PATH` 或 `--queue-path` / `CASTOR_QUEUE_PATH`）。
 
-因此，**在不同项目目录通过 stdio、HTTP/SSE 或 `castor:cli` 启动，读写的始终是同一份 `<repo_root>/.castor-chats.json`**，不会分裂产生两份数据。
+因此，**在不同项目目录通过 stdio、HTTP/SSE 或 `castor:cli` 启动，读写的始终是同一份 `<repo_root>/.castor-chats.json` 与 `<repo_root>/.castor-queues.json`**，不会分裂产生两份数据。
 
 ---
 
@@ -183,15 +184,21 @@ pnpm castor:cli chat "Hello Gemini" --timeout 90
 - `needs_human_approval`：命中 `ask` / `deny` 规则等待人工操作；**严禁重发 `castor_chat`**，引导用户在 `url` 页面点击确认后调用 `castor_inspect` 回收结果。
 - `error`：读取 `error` 并先用 `pnpm castor:cli status` 核实页面或扩展连接状态。
 
-### 统一标签页编排与跨设备同步
+### 统一标签页编排、消息队列与双源跨设备感知
 
 - **Unified Tab Orchestrator（统一标签页编排器）**：
   - **全量接管与持久化**：同时接管人工打开与 MCP 调度的 Gemini 标签页，状态持久化至 `chrome.storage.session`，抵御 MV3 Service Worker 休眠。
   - **零丢包切换（Busy Demote / Idle Promote）**：运行中的标签页忙碌时降级保留而不打断生成，空闲标签页按需提升复用；配合全局单 `chatId` 胜者选举（Survivor-Election）去重，确保 1-Chat-1-Tab 隔离。
-  - **后台池容量与自动恢复**：后台标签池默认 5 个标签页 LRU 上限（支持忙碌期弹性超载），并由 5 分钟 TTL 定时 GC（`chrome.alarms`）回收长期空闲页；轮次进行中若标签页意外关闭，支持每轮一次自动重生（Auto-Respawn），并通过侧边栏活跃会话自动感知同步切换。
-- **Cross-Device Sync Sentinel（跨设备同步哨兵）**：
-  - 通过 **窗口聚焦检测（15s 冷却） + 90s 低频侧边栏巡检** 感知用户在手机或其它设备新产生的对话并持久化至本地历史。
-  - 当检测到远端有新轮次且本地对应标签页输入框草稿为空时，自动重载陈旧标签页（Stale Tab）并触发缓存失效，避免漏读移动端最新消息。
+  - **后台池容量、队列保护与自动恢复**：后台标签池默认 5 个标签页 LRU 上限（支持忙碌期弹性超载），由 5 分钟 TTL 定时 GC（`chrome.alarms`）回收长期空闲页，并自动豁免存在待发消息队列的标签页免遭回收或自动重载；轮次进行中若标签页意外关闭，支持每轮一次自动重生（Auto-Respawn）。
+- **Gemini Web 持久化消息队列（Message Queue）**：
+  - **后端权威落盘 + 离线热缓存**：队列状态由 `@castor/server` 持久化至 `.castor-queues.json`（同步写入扩展 `chrome.storage.local` 离线热缓存，WS 重连自动合并），支持 F5 刷新与标签页切换秒恢复。
+  - **自然停靠交互与草稿保护**：生成忙碌期间在 Gemini 输入框上方自动停靠 Shadow DOM 队列条（自适应浅/深色主题），支持 `Enter` 或 `+ 加入队列` 一键入队、编辑、上移/下移、回填输入框、暂停/继续与清空；当前回复结束后静默自动派发下一条并保留输入框未发送草稿，且**自动 `"继续"` 严格优先于队列发送**。
+- **后台无焦点注入与自动 `"继续"` 加固**：
+  - 后台/非激活标签页采用 `ClipboardEvent` paste + `InputEvent` 与 `MutationObserver` 发送按钮就绪监听，规避浏览器后台定时器节流与停止按钮竞态；正文提取自动排除 `<model-thoughts>` 思考容器并完整保留多段回复尾段。
+  - 自动 `"继续"` 扫描回复末尾 5 行有效文本（支持裸动词、引号短扩展与英文变体），覆盖刷新对账恢复后的自动续接与瞬态派发重试。
+- **双源跨设备 / 未打开会话变化感知（SessionChangeWatcher）**：
+  - **网络 + DOM 双源捕获**：在 MAIN 世界只读监听 `batchexecute` 侧边栏响应（提取 `updatedAtMs` / 分区元数据，无硬编码 `rpcid`，2MB 解析上限），结合 1200ms 防抖侧边栏 `MutationObserver` 与多标签页轮询哨兵（默认抓取前 30 条并识别置顶 `Pinned` / 最近 `Recent` 分区）。
+  - **自动后台打开与陈旧页安全重载**：基于 `chrome.storage.session` 持久化分区基线（冷启动仅建基线不误开），同时识别置顶区与最近区的排名跃升、时间戳递增与活跃生成；已打开空闲且无草稿/无队列的陈旧页安全自动重载，未打开的远端变化会话自动在后台打开，并内置四重防抖护栏（人工关闭 5 分钟抑制、Castor 主动关闭 2 分钟防反弹、单会话 60 秒冷却、单周期最多自动打开 2 个）。
 - **HTTP `/mcp` 404 会话自愈**：使用 Streamable HTTP（`http://127.0.0.1:18961/mcp`）时，若因服务端重启导致 `mcp-session-id` 失效并返回 HTTP `404`，支持客户端自动重新握手建连。
 
 ### `policy.json` 自动审批与常用诊断命令
