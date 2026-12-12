@@ -21,12 +21,47 @@ export const AUTO_CONTINUE_PROMPT = "继续";
 export const MAX_AUTO_CONTINUE_ROUNDS = 5;
 export const CASTOR_TAB_GROUP_TITLE = "Castor Pool";
 export const MAX_CHAT_HISTORY_ENTRIES = 50;
+export const MAX_TURN_SNAPSHOT_ENTRIES = 50;
+export const MAX_TURN_SNAPSHOT_TEXT_BYTES = 200 * 1024;
 export const MAX_BACKGROUND_POOL_TABS = 5;
 export const IDLE_TAB_TTL_MS = 300_000;
 export const CROSS_DEVICE_POLL_INTERVAL_MS = 90_000;
 export const CROSS_DEVICE_FOCUS_COOLDOWN_MS = 15_000;
 export const AUTO_RESPAWN_DELAY_MS = 300;
 export const EXTENSION_RELOAD_DELAY_MS = 100;
+export const MAX_ATTACHMENT_COUNT = 5;
+export const MAX_ATTACHMENT_FILE_BYTES = 10 * 1024 * 1024;
+export const MAX_ATTACHMENTS_TOTAL_BYTES = 20 * 1024 * 1024;
+export const MAX_INLINE_FILES = 10;
+export const MAX_INLINE_FILE_BYTES = 128 * 1024;
+export const MAX_INLINE_FILES_TOTAL_BYTES = 256 * 1024;
+export const THINKING_MODEL_DEFAULT_TIMEOUT_SEC = 180;
+
+export function isThinkingOrDeepModel(
+  modelLabel: string | null | undefined,
+): boolean {
+  if (!modelLabel) {
+    return false;
+  }
+  const normalized = modelLabel.trim();
+  if (!normalized) {
+    return false;
+  }
+  if (
+    /thinking|deep\s*research|reasoning|思考|深度研究|深度思考|推理/i.test(
+      normalized,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /\b(?:pro|ultra)\b/i.test(normalized) &&
+    !/\b(?:flash|fast)\b|快速/i.test(normalized)
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export const ClientRoleSchema = z.enum(["extension", "proxy", "cli"]);
 export type ClientRole = z.infer<typeof ClientRoleSchema>;
@@ -252,6 +287,40 @@ export const DebugDumpDomResultSchema = z.object({
 });
 export type DebugDumpDomResult = z.infer<typeof DebugDumpDomResultSchema>;
 
+export const EncodedAttachmentSchema = z.object({
+  name: z.string().min(1).max(255),
+  mimeType: z.string().min(1).max(128),
+  base64: z.string().min(1),
+  sizeBytes: z.number().int().positive(),
+});
+export type EncodedAttachment = z.infer<typeof EncodedAttachmentSchema>;
+
+export const InlineFileSpecSchema = z.object({
+  path: z.string().min(1),
+  startLine: z.number().int().positive().optional(),
+  endLine: z.number().int().positive().optional(),
+  label: z.string().min(1).max(200).optional(),
+});
+export type InlineFileSpec = z.infer<typeof InlineFileSpecSchema>;
+
+export const InlineFileSummarySchema = z.object({
+  path: z.string(),
+  startLine: z.number().int().positive().optional(),
+  endLine: z.number().int().positive().optional(),
+  sha256: z.string(),
+  status: z.enum(["inlined", "deduplicated"]),
+  bytes: z.number().int().nonnegative(),
+});
+export type InlineFileSummary = z.infer<typeof InlineFileSummarySchema>;
+
+export const ModelSwitchStatusSchema = z.enum([
+  "already_active",
+  "switched",
+  "not_found",
+  "unavailable",
+]);
+export type ModelSwitchStatus = z.infer<typeof ModelSwitchStatusSchema>;
+
 // castor.chat / castor_chat
 export const CastorChatParamsSchema = z.object({
   prompt: z.string().min(1),
@@ -259,8 +328,12 @@ export const CastorChatParamsSchema = z.object({
   newChat: z.boolean().optional(),
   accountIndex: z.number().int().nonnegative().optional(),
   timeoutMs: z.number().int().positive().optional(),
+  timeoutExplicit: z.boolean().optional(),
   waitForCompletion: z.boolean().optional(),
   ephemeral: z.boolean().optional(),
+  attachments: z.array(z.string().min(1)).max(MAX_ATTACHMENT_COUNT).optional(),
+  inlineFiles: z.array(InlineFileSpecSchema).max(MAX_INLINE_FILES).optional(),
+  model: z.string().min(1).max(100).optional(),
 });
 export type CastorChatParams = z.infer<typeof CastorChatParamsSchema>;
 
@@ -269,6 +342,10 @@ export const CastorChatResultSchema = z.object({
   tabId: z.number().int().optional(),
   url: z.string(),
   title: z.string().optional(),
+  activeModel: z.string().optional(),
+  modelSwitched: z.boolean().optional(),
+  attachedFiles: z.array(z.string()).optional(),
+  inlineFileSummaries: z.array(InlineFileSummarySchema).optional(),
   state: TurnStateSchema,
   previewText: z.string(),
   markdown: z.string().optional(),
@@ -368,6 +445,11 @@ export const ExtSendPromptParamsSchema = z.object({
   tabId: z.number().int().optional(),
   ephemeral: z.boolean().optional(),
   asyncDispatch: z.boolean().optional(),
+  attachments: z
+    .array(EncodedAttachmentSchema)
+    .max(MAX_ATTACHMENT_COUNT)
+    .optional(),
+  model: z.string().min(1).max(100).optional(),
 });
 export type ExtSendPromptParams = z.infer<typeof ExtSendPromptParamsSchema>;
 
@@ -376,6 +458,9 @@ export const ExtSendPromptResultSchema = z.object({
   tabId: z.number().int().optional(),
   url: z.string(),
   accepted: z.boolean(),
+  activeModel: z.string().optional(),
+  modelSwitched: z.boolean().optional(),
+  attachedCount: z.number().int().nonnegative().optional(),
 });
 export type ExtSendPromptResult = z.infer<typeof ExtSendPromptResultSchema>;
 
@@ -406,7 +491,7 @@ export const ExtExtractMarkdownResultSchema = z.object({
   chatId: z.string(),
   tabId: z.number().int().optional(),
   markdown: z.string(),
-  method: z.enum(["clipboard", "turndown", "text"]).optional(),
+  method: z.enum(["clipboard", "dom_markdown", "turndown", "text"]).optional(),
 });
 export type ExtExtractMarkdownResult = z.infer<
   typeof ExtExtractMarkdownResultSchema

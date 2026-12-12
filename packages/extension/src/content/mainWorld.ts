@@ -14,6 +14,7 @@ import {
   MAX_BATCHEXECUTE_PARSE_BYTES,
   parseBatchexecuteSidebarChats,
 } from "./sidebarNetworkParser.js";
+import { classifyGeminiNetworkUrl } from "./streamEndpoint.js";
 
 interface ArmedClipboardState {
   token: string;
@@ -277,8 +278,8 @@ function extractFetchUrl(input: RequestInfo | URL): string {
       _init?: RequestInit,
     ): Promise<Response> {
       const url = extractFetchUrl(input);
-      const isStreamGenerate = url.includes("StreamGenerate");
-      const isBatchexecute = url.includes("batchexecute");
+      const { isStreamGenerate, isBatchexecute } =
+        classifyGeminiNetworkUrl(url);
 
       if (isStreamGenerate) {
         emitNetworkEvent("fetch", "request_start", url);
@@ -501,10 +502,12 @@ function extractFetchUrl(input: RequestInfo | URL): string {
     ): void {
       try {
         const urlStr = typeof url === "string" ? url : String(url);
+        const { isStreamGenerate, isBatchexecute } =
+          classifyGeminiNetworkUrl(urlStr);
         xhrMetaMap.set(this, {
           url: urlStr,
-          isStreamGenerate: urlStr.includes("StreamGenerate"),
-          isBatchexecute: urlStr.includes("batchexecute"),
+          isStreamGenerate,
+          isBatchexecute,
           ttfbEmitted: false,
           terminalEmitted: false,
         });

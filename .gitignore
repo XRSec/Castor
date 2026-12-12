@@ -4,6 +4,7 @@ node_modules/
 .DS_Store
 .castor-chats.json
 .castor-queues.json
+.castor-snapshots.json
 .env
 .env.*
 *.log

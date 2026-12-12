@@ -9,11 +9,13 @@ export interface CastorServerConfig {
   policyPath: string;
   historyPath: string;
   queuePath: string;
+  snapshotPath: string;
   defaultAccountIndex?: number;
   httpEnabled: boolean;
   httpPort: number;
   defaultWaitTimeoutSec: number;
   serverVersion: string;
+  attachmentAllowedRoots?: string[];
 }
 
 const DEFAULT_HTTP_PORT = 18961;
@@ -54,9 +56,11 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
   let cliPolicy: string | undefined;
   let cliHistory: string | undefined;
   let cliQueue: string | undefined;
+  let cliSnapshot: string | undefined;
   let cliAccount: number | undefined;
   let cliHttp = false;
   let cliHttpPort: number | undefined;
+  const cliAttachmentRoots: string[] = [];
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -70,6 +74,8 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
       cliHistory = path.resolve(argv[++i]!);
     } else if (arg === "--queue-path" && argv[i + 1]) {
       cliQueue = path.resolve(argv[++i]!);
+    } else if (arg === "--snapshot-path" && argv[i + 1]) {
+      cliSnapshot = path.resolve(argv[++i]!);
     } else if (arg === "--account" && argv[i + 1]) {
       cliAccount = parseOptionalInt(argv[++i]);
     } else if (arg === "--http") {
@@ -77,6 +83,11 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
     } else if (arg === "--http-port" && argv[i + 1]) {
       cliHttp = true;
       cliHttpPort = parseOptionalInt(argv[++i]);
+    } else if (arg === "--attachment-root" && argv[i + 1]) {
+      const rawRoot = argv[++i]!.trim();
+      if (rawRoot.length > 0) {
+        cliAttachmentRoots.push(path.resolve(rawRoot));
+      }
     }
   }
 
@@ -91,6 +102,15 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
     : undefined;
   const envQueue = process.env.CASTOR_QUEUE_PATH
     ? path.resolve(process.env.CASTOR_QUEUE_PATH)
+    : undefined;
+  const envSnapshot = process.env.CASTOR_SNAPSHOT_PATH
+    ? path.resolve(process.env.CASTOR_SNAPSHOT_PATH)
+    : undefined;
+  const envAttachmentRoots = process.env.CASTOR_ATTACHMENT_ROOTS
+    ? process.env.CASTOR_ATTACHMENT_ROOTS.split(path.delimiter)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0)
+        .map((s) => path.resolve(s))
     : undefined;
 
   const wsHost =
@@ -120,6 +140,12 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
     envQueue ??
     path.resolve(path.dirname(policyPath), ".castor-queues.json");
 
+  const snapshotPath =
+    options.overrides?.snapshotPath ??
+    cliSnapshot ??
+    envSnapshot ??
+    path.resolve(path.dirname(policyPath), ".castor-snapshots.json");
+
   const defaultAccountIndex =
     options.overrides?.defaultAccountIndex ?? cliAccount ?? envAccount;
 
@@ -133,12 +159,21 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
     options.overrides?.httpEnabled ??
     (cliHttp || envHttpPort !== undefined);
 
+  const attachmentAllowedRoots =
+    options.overrides?.attachmentAllowedRoots ??
+    (cliAttachmentRoots.length > 0
+      ? cliAttachmentRoots
+      : envAttachmentRoots && envAttachmentRoots.length > 0
+        ? envAttachmentRoots
+        : undefined);
+
   return {
     wsHost,
     wsPort,
     policyPath,
     historyPath,
     queuePath,
+    snapshotPath,
     ...(defaultAccountIndex !== undefined && defaultAccountIndex >= 0
       ? { defaultAccountIndex }
       : {}),
@@ -147,5 +182,8 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
     defaultWaitTimeoutSec:
       options.overrides?.defaultWaitTimeoutSec ?? DEFAULT_WAIT_TIMEOUT_SEC,
     serverVersion: options.overrides?.serverVersion ?? SERVER_VERSION,
+    ...(attachmentAllowedRoots !== undefined
+      ? { attachmentAllowedRoots }
+      : {}),
   };
 }

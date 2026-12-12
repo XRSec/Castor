@@ -1644,6 +1644,92 @@ async function testAutoContinueTransientFailuresAndStopButtonWait(
   }
 }
 
+async function testA9ModelAndAttachmentDispatchAndSnapshot(
+  _state: unknown,
+  resetDom: (url: string) => void,
+): Promise<void> {
+  resetDom("https://gemini.google.com/app/a9-chat");
+
+  const doc = globalThis.document as unknown as {
+    querySelectorAll: (selector: string) => MockElement[];
+  };
+  const prevQsa = doc.querySelectorAll;
+  const modelBtn = new MockElement("button", "2.5 Pro keyboard_arrow_down", {
+    attrs: { "data-test-id": "bard-mode-menu-button" },
+  });
+  doc.querySelectorAll = (selector: string) => {
+    if (selector === '[data-test-id="bard-mode-menu-button"]') {
+      return [modelBtn];
+    }
+    return prevQsa(selector);
+  };
+
+  const fsm = new TurnFsmController(() => {});
+  try {
+    const snap = fsm.getSnapshot();
+    assertEqual(
+      snap.activeModel,
+      "2.5 Pro",
+      "getSnapshot() should include activeModel from modelSwitcherButton",
+    );
+
+    const calls: Array<{ prompt: string; options?: unknown }> = [];
+    const okRes = await fsm.dispatchPromptWithAck(
+      "Review attachment",
+      async (prompt, options) => {
+        calls.push({ prompt, options });
+        return {
+          ok: true,
+          activeModel: "2.5 Pro",
+          modelSwitched: true,
+          attachedCount: 1,
+        };
+      },
+      {
+        model: "pro",
+        attachments: [
+          {
+            name: "a.txt",
+            mimeType: "text/plain",
+            base64: "YQ==",
+            sizeBytes: 1,
+          },
+        ],
+      },
+    );
+
+    assertEqual(okRes.ok, true, "A-9 dispatch should succeed");
+    assertEqual(okRes.activeModel, "2.5 Pro", "Should propagate activeModel");
+    assertEqual(okRes.modelSwitched, true, "Should propagate modelSwitched");
+    assertEqual(okRes.attachedCount, 1, "Should propagate attachedCount");
+    assertEqual(calls.length, 1, "Should invoke injector once on first attempt");
+
+    // Pre-submit model/attachment failure should fail immediately without retry
+    let failCount = 0;
+    const failRes = await fsm.dispatchPromptWithAck(
+      "Bad model",
+      async () => {
+        failCount += 1;
+        return {
+          ok: false,
+          error: "Requested model not found",
+          activeModel: "2.5 Flash",
+          modelSwitched: false,
+        };
+      },
+      { model: "missing" },
+    );
+    assertEqual(failRes.ok, false, "Pre-submit failure should return ok: false");
+    assertEqual(failRes.activeModel, "2.5 Flash", "Should preserve activeModel on failure");
+    assertEqual(failRes.modelSwitched, false, "Should preserve modelSwitched: false");
+    assertEqual(failCount, 1, "Should not retry pre-submit model/attachment failure");
+    assertEqual(fsm.getSnapshot().state, TurnState.ERROR, "FSM should transition to ERROR");
+  } finally {
+    fsm.stop();
+    doc.querySelectorAll = prevQsa;
+  }
+}
+
 async function run(): Promise<void> {
   const { state, resetDom } = installBrowserShim(
     "https://gemini.google.com/app",
@@ -1679,6 +1765,7 @@ async function run(): Promise<void> {
     resetDom,
   );
   await testAutoContinueTransientFailuresAndStopButtonWait(state, resetDom);
+  await testA9ModelAndAttachmentDispatchAndSnapshot(state, resetDom);
 }
 
 run()

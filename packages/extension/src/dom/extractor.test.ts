@@ -1,4 +1,10 @@
-import { readPreviewText } from "./extractor.js";
+import { extractLatestMarkdown, readPreviewText } from "./extractor.js";
+import {
+  CASTOR_ARM_CLIPBOARD_EVENT,
+  CASTOR_CLIPBOARD_CAPTURED_EVENT,
+  type ArmClipboardDetail,
+  type ClipboardCapturedDetail,
+} from "../shared/messages.js";
 
 function assertEqual<T>(actual: T, expected: T, message: string): void {
   if (actual !== expected) {
@@ -11,8 +17,10 @@ function assertEqual<T>(actual: T, expected: T, message: string): void {
 class MockElement {
   tagName: string;
   isConnected = true;
+  hidden = false;
   parentElement: MockElement | null = null;
   children: MockElement[] = [];
+  onClick?: () => void;
   private _text = "";
   private attrs = new Map<string, string>();
 
@@ -84,6 +92,22 @@ class MockElement {
     return false;
   }
 
+  getBoundingClientRect(): { width: number; height: number } {
+    return { width: 24, height: 24 };
+  }
+
+  getClientRects(): Array<{ width: number; height: number }> {
+    return [{ width: 24, height: 24 }];
+  }
+
+  dispatchEvent(_event: Event): boolean {
+    return true;
+  }
+
+  click(): void {
+    this.onClick?.();
+  }
+
   matches(selector: string): boolean {
     if (selector === "model-response") {
       return this.tagName === "MODEL-RESPONSE";
@@ -97,6 +121,15 @@ class MockElement {
     if (selector === '[data-test-id*="thought"]') {
       const val = this.getAttribute("data-test-id") ?? "";
       return val.includes("thought");
+    }
+    if (selector === 'button[aria-label*="Copy" i]') {
+      return (
+        this.tagName === "BUTTON" &&
+        (this.getAttribute("aria-label") ?? "").toLowerCase().includes("copy")
+      );
+    }
+    if (selector === "[hidden]") {
+      return this.hidden || this.attrs.has("hidden");
     }
     if (selector.startsWith(".")) {
       const cls = selector.slice(1);
@@ -147,10 +180,28 @@ function el(
   return new MockElement(tag, attrs, children, text);
 }
 
-function run(): void {
+async function run(): Promise<void> {
   let responses: MockElement[] = [];
+  const winTarget = new EventTarget();
 
   (globalThis as Record<string, unknown>).HTMLElement = MockElement;
+  if (typeof (globalThis as Record<string, unknown>).MouseEvent === "undefined") {
+    (globalThis as Record<string, unknown>).MouseEvent = class MockMouseEvent extends Event {
+      constructor(type: string, init?: EventInit) {
+        super(type, init);
+      }
+    };
+  }
+  (globalThis as Record<string, unknown>).window = {
+    addEventListener: winTarget.addEventListener.bind(winTarget),
+    removeEventListener: winTarget.removeEventListener.bind(winTarget),
+    dispatchEvent: winTarget.dispatchEvent.bind(winTarget),
+    getComputedStyle: () => ({
+      display: "block",
+      visibility: "visible",
+      opacity: "1",
+    }),
+  };
   (globalThis as Record<string, unknown>).document = {
     querySelectorAll: (selector: string) => {
       if (selector === "model-response") {
@@ -280,7 +331,121 @@ function run(): void {
   assertEqual(readPreviewText(-2), "Second reply", "messageIndex=-2");
   assertEqual(readPreviewText(99), "", "Out-of-bounds messageIndex returns empty");
 
+  // (f) extractLatestMarkdown: copyButton absent -> dom_markdown
+  responses = [
+    el("model-response", undefined, [
+      el("model-thoughts", undefined, [
+        el("div", { class: "markdown" }, undefined, "Hidden thought"),
+      ]),
+      el("message-content", undefined, [
+        el("div", { class: "markdown" }, [
+          el("h2", undefined, undefined, "Heading"),
+          el("p", undefined, [
+            el("strong", undefined, undefined, "Bold"),
+          ]),
+          el("pre", undefined, [
+            el("code", { class: "language-ts" }, undefined, "const x = 1;"),
+          ]),
+        ]),
+      ]),
+    ]),
+  ];
+  const absentRes = await extractLatestMarkdown();
+  assertEqual(absentRes.method, "dom_markdown", "copyButton absent uses dom_markdown");
+  assertEqual(
+    absentRes.markdown,
+    "## Heading\n\n**Bold**\n\n```ts\nconst x = 1;\n```",
+    "copyButton absent preserves structured Markdown and excludes thoughts",
+  );
+
+  // (g) extractLatestMarkdown: clipboard capture -> clipboard
+  let armedToken = "";
+  const onArm = (ev: Event) => {
+    armedToken =
+      (ev as CustomEvent<ArmClipboardDetail | undefined>).detail?.token ?? "";
+  };
+  winTarget.addEventListener(CASTOR_ARM_CLIPBOARD_EVENT, onArm);
+
+  const copyBtnOk = el("button", { "aria-label": "Copy" }, undefined, "Copy");
+  copyBtnOk.onClick = () => {
+    winTarget.dispatchEvent(
+      new CustomEvent<ClipboardCapturedDetail>(CASTOR_CLIPBOARD_CAPTURED_EVENT, {
+        detail: { token: armedToken, text: "Clipboard **Markdown**" },
+      }),
+    );
+  };
+  responses = [
+    el("model-response", undefined, [
+      el("message-content", undefined, [
+        el("div", { class: "markdown" }, undefined, "DOM fallback"),
+      ]),
+      el("div", { class: "response-footer" }, [copyBtnOk]),
+    ]),
+  ];
+  const clipRes = await extractLatestMarkdown();
+  assertEqual(clipRes.method, "clipboard", "Clipboard capture method");
+  assertEqual(
+    clipRes.markdown,
+    "Clipboard **Markdown**",
+    "Clipboard capture markdown",
+  );
+  winTarget.removeEventListener(CASTOR_ARM_CLIPBOARD_EVENT, onArm);
+
+  // (h) extractLatestMarkdown: clipboard timeout -> dom_markdown
+  const copyBtnTimeout = el(
+    "button",
+    { "aria-label": "Copy" },
+    undefined,
+    "Copy",
+  );
+  responses = [
+    el("model-response", undefined, [
+      el("message-content", undefined, [
+        el("div", { class: "markdown" }, [
+          el("p", undefined, [el("strong", undefined, undefined, "Timeout MD")]),
+        ]),
+      ]),
+      el("div", { class: "response-footer" }, [copyBtnTimeout]),
+    ]),
+  ];
+  const timeoutRes = await extractLatestMarkdown();
+  assertEqual(
+    timeoutRes.method,
+    "dom_markdown",
+    "Clipboard timeout falls back to dom_markdown",
+  );
+  assertEqual(
+    timeoutRes.markdown,
+    "**Timeout MD**",
+    "Clipboard timeout preserves structured Markdown",
+  );
+
+  // (i) extractLatestMarkdown: empty structured result -> text
+  responses = [
+    el("model-response", undefined, [
+      el("message-content", undefined, [
+        el(
+          "div",
+          { class: "markdown", "aria-hidden": "true" },
+          undefined,
+          "Plain text only",
+        ),
+      ]),
+    ]),
+  ];
+  const textFallbackRes = await extractLatestMarkdown();
+  assertEqual(
+    textFallbackRes.method,
+    "text",
+    "Empty structured dom_markdown falls back to text",
+  );
+  assertEqual(
+    textFallbackRes.markdown,
+    "Plain text only",
+    "Text fallback returns preview text",
+  );
+
   console.log("[extractor.test] PASS");
 }
 
-run();
+void run();

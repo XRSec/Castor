@@ -5,6 +5,7 @@ import {
   type ArmClipboardDetail,
   type ClipboardCapturedDetail,
 } from "../shared/messages.js";
+import { domToMarkdown, isThoughtContainerElement } from "./domToMarkdown.js";
 import { PROBE_SELECTORS, queryAllProbe, queryProbe } from "./selectors.js";
 
 const THOUGHT_CONTAINER_SELECTORS = [
@@ -14,12 +15,6 @@ const THOUGHT_CONTAINER_SELECTORS = [
   ".thought-container",
   ".model-thoughts",
 ] as const;
-
-const THOUGHT_CLASS_NAMES = new Set([
-  "thoughts-container",
-  "thought-container",
-  "model-thoughts",
-]);
 
 function getElementText(el: Element): string {
   if (el instanceof HTMLElement) {
@@ -43,32 +38,19 @@ function selectResponseElement(messageIndex?: number): Element | null {
   return responses.elements[resolvedIndex] ?? null;
 }
 
-function isThoughtContainerElement(el: Element): boolean {
-  if (el.tagName.toUpperCase() === "MODEL-THOUGHTS") {
-    return true;
+function containsDescendant(ancestor: Element, candidate: Element): boolean {
+  if (ancestor === candidate) {
+    return false;
   }
-  const testId = el.getAttribute("data-test-id");
-  if (testId && testId.toLowerCase().includes("thought")) {
-    return true;
+  if (typeof ancestor.contains === "function") {
+    return ancestor.contains(candidate);
   }
-  const classAttr = el.getAttribute("class");
-  if (classAttr) {
-    for (const token of classAttr.split(/\s+/)) {
-      if (THOUGHT_CLASS_NAMES.has(token)) {
-        return true;
-      }
+  let cur: Element | null = candidate.parentElement;
+  while (cur) {
+    if (cur === ancestor) {
+      return true;
     }
-  }
-  if (typeof el.matches === "function") {
-    for (const selector of THOUGHT_CONTAINER_SELECTORS) {
-      try {
-        if (el.matches(selector)) {
-          return true;
-        }
-      } catch {
-        // Ignore unsupported selector syntax in lightweight DOM mocks.
-      }
-    }
+    cur = cur.parentElement;
   }
   return false;
 }
@@ -94,23 +76,6 @@ function isInsideThoughtContainer(el: Element, boundary: Element): boolean {
     }
     if (cur === boundary) {
       break;
-    }
-    cur = cur.parentElement;
-  }
-  return false;
-}
-
-function containsDescendant(ancestor: Element, candidate: Element): boolean {
-  if (ancestor === candidate) {
-    return false;
-  }
-  if (typeof ancestor.contains === "function") {
-    return ancestor.contains(candidate);
-  }
-  let cur: Element | null = candidate.parentElement;
-  while (cur) {
-    if (cur === ancestor) {
-      return true;
     }
     cur = cur.parentElement;
   }
@@ -188,12 +153,7 @@ function extractNonThoughtText(responseEl: Element): string {
   return parts.join("\n\n");
 }
 
-export function readPreviewText(messageIndex?: number): string {
-  const responseEl = selectResponseElement(messageIndex);
-  if (!responseEl) {
-    return "";
-  }
-
+function findNonThoughtResponseBodies(responseEl: Element): Element[] {
   for (const strategy of PROBE_SELECTORS.responseTextBody) {
     let matches: Element[] = [];
     try {
@@ -208,13 +168,25 @@ export function readPreviewText(messageIndex?: number): string {
       continue;
     }
 
-    const deduplicated = nonThought.filter(
+    return nonThought.filter(
       (el) =>
         !nonThought.some(
           (other) => other !== el && containsDescendant(el, other),
         ),
     );
-    const parts = deduplicated
+  }
+  return [];
+}
+
+export function readPreviewText(messageIndex?: number): string {
+  const responseEl = selectResponseElement(messageIndex);
+  if (!responseEl) {
+    return "";
+  }
+
+  const bodies = findNonThoughtResponseBodies(responseEl);
+  if (bodies.length > 0) {
+    const parts = bodies
       .map(getElementText)
       .filter((text) => text.length > 0);
     if (parts.length > 0) {
@@ -223,6 +195,31 @@ export function readPreviewText(messageIndex?: number): string {
   }
 
   return extractNonThoughtText(responseEl);
+}
+
+function extractDomMarkdown(responseEl: Element): string {
+  const bodies = findNonThoughtResponseBodies(responseEl);
+  if (bodies.length > 0) {
+    const markdown = domToMarkdown(bodies);
+    if (markdown.length > 0) {
+      return markdown;
+    }
+  }
+  return domToMarkdown(responseEl);
+}
+
+function resolveFallbackMarkdown(
+  responseEl: Element,
+  messageIndex?: number,
+): { markdown: string; method: "dom_markdown" | "text" } {
+  const domMd = extractDomMarkdown(responseEl);
+  if (domMd.length > 0) {
+    return { markdown: domMd, method: "dom_markdown" };
+  }
+  return {
+    markdown: readPreviewText(messageIndex),
+    method: "text",
+  };
 }
 
 function findCopyButtonForResponse(responseEl: Element): HTMLElement | null {
@@ -262,7 +259,7 @@ function findCopyButtonForResponse(responseEl: Element): HTMLElement | null {
 
 export async function extractLatestMarkdown(messageIndex?: number): Promise<{
   markdown: string;
-  method: "clipboard" | "text";
+  method: "clipboard" | "dom_markdown" | "text";
 }> {
   const responseEl = selectResponseElement(messageIndex);
   if (!responseEl) {
@@ -271,72 +268,69 @@ export async function extractLatestMarkdown(messageIndex?: number): Promise<{
 
   const copyBtn = findCopyButtonForResponse(responseEl);
   if (!copyBtn) {
-    return {
-      markdown: readPreviewText(messageIndex),
-      method: "text",
-    };
+    return resolveFallbackMarkdown(responseEl, messageIndex);
   }
 
   const token = crypto.randomUUID();
 
-  return new Promise<{ markdown: string; method: "clipboard" | "text" }>(
-    (resolve) => {
-      let settled = false;
+  return new Promise<{
+    markdown: string;
+    method: "clipboard" | "dom_markdown" | "text";
+  }>((resolve) => {
+    let settled = false;
 
-      const cleanup = () => {
-        window.removeEventListener(
-          CASTOR_CLIPBOARD_CAPTURED_EVENT,
-          onCaptured,
-        );
-        clearTimeout(timer);
-      };
-
-      const onCaptured = (event: Event) => {
-        const detail = (event as CustomEvent<ClipboardCapturedDetail | undefined>)
-          .detail;
-        if (!detail || detail.token !== token) {
-          return;
-        }
-        if (settled) {
-          return;
-        }
-        settled = true;
-        cleanup();
-        resolve({
-          markdown: detail.text,
-          method: "clipboard",
-        });
-      };
-
-      const timer = setTimeout(() => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        cleanup();
-        resolve({
-          markdown: readPreviewText(messageIndex),
-          method: "text",
-        });
-      }, CLIPBOARD_INTERCEPT_TIMEOUT_MS);
-
-      window.addEventListener(CASTOR_CLIPBOARD_CAPTURED_EVENT, onCaptured);
-
-      window.dispatchEvent(
-        new CustomEvent<ArmClipboardDetail>(CASTOR_ARM_CLIPBOARD_EVENT, {
-          detail: {
-            token,
-            ttlMs: CLIPBOARD_INTERCEPT_TIMEOUT_MS,
-          },
-        }),
+    const cleanup = () => {
+      window.removeEventListener(
+        CASTOR_CLIPBOARD_CAPTURED_EVENT,
+        onCaptured,
       );
+      clearTimeout(timer);
+    };
 
-      try {
-        copyBtn.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
-        copyBtn.click();
-      } catch {
-        // Timeout handler will resolve with DOM text fallback.
+    const settleFallback = () => {
+      if (settled) {
+        return;
       }
-    },
-  );
+      settled = true;
+      cleanup();
+      resolve(resolveFallbackMarkdown(responseEl, messageIndex));
+    };
+
+    const onCaptured = (event: Event) => {
+      const detail = (event as CustomEvent<ClipboardCapturedDetail | undefined>)
+        .detail;
+      if (!detail || detail.token !== token) {
+        return;
+      }
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve({
+        markdown: detail.text,
+        method: "clipboard",
+      });
+    };
+
+    const timer = setTimeout(settleFallback, CLIPBOARD_INTERCEPT_TIMEOUT_MS);
+
+    window.addEventListener(CASTOR_CLIPBOARD_CAPTURED_EVENT, onCaptured);
+
+    window.dispatchEvent(
+      new CustomEvent<ArmClipboardDetail>(CASTOR_ARM_CLIPBOARD_EVENT, {
+        detail: {
+          token,
+          ttlMs: CLIPBOARD_INTERCEPT_TIMEOUT_MS,
+        },
+      }),
+    );
+
+    try {
+      copyBtn.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+      copyBtn.click();
+    } catch {
+      settleFallback();
+    }
+  });
 }

@@ -6,8 +6,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import {
+  MAX_ATTACHMENT_COUNT,
+  MAX_INLINE_FILES,
   TurnState,
   type AutoApprovedToolLog,
+  type InlineFileSummary,
   type PendingApprovalInfo,
   type TurnState as TurnStateType,
 } from "@castor/shared";
@@ -26,6 +29,10 @@ export interface McpChatToolOutput {
   chat_id: string;
   url: string;
   title?: string;
+  active_model?: string;
+  model_switched?: boolean;
+  attached_files?: string[];
+  inline_files?: InlineFileSummary[];
   markdown?: string;
   preview_text: string;
   pending_approval?: PendingApprovalInfo;
@@ -59,6 +66,10 @@ export function formatTurnPayload(input: {
   chatId: string;
   url: string;
   title?: string;
+  activeModel?: string;
+  modelSwitched?: boolean;
+  attachedFiles?: string[];
+  inlineFileSummaries?: InlineFileSummary[];
   state: TurnStateType;
   previewText: string;
   markdown?: string;
@@ -77,6 +88,18 @@ export function formatTurnPayload(input: {
     chat_id: input.chatId,
     url: input.url,
     ...(input.title !== undefined ? { title: input.title } : {}),
+    ...(input.activeModel !== undefined
+      ? { active_model: input.activeModel }
+      : {}),
+    ...(input.modelSwitched !== undefined
+      ? { model_switched: input.modelSwitched }
+      : {}),
+    ...(input.attachedFiles !== undefined
+      ? { attached_files: input.attachedFiles }
+      : {}),
+    ...(input.inlineFileSummaries !== undefined
+      ? { inline_files: input.inlineFileSummaries }
+      : {}),
     ...(input.markdown !== undefined ? { markdown: input.markdown } : {}),
     preview_text: input.previewText,
     ...(input.pendingApproval !== undefined
@@ -102,7 +125,7 @@ export const CASTOR_MCP_INSTRUCTIONS = [
   "",
   "Tool Workflow:",
   "1. `castor_find_chats`: Search or list existing Gemini chats across open tabs and history before starting redundant chats.",
-  "2. `castor_chat`: Send a prompt to Gemini Web. Omit `chat_id` to start a new chat; provide `chat_id` to continue an existing chat. Set `wait_for_completion: false` for async fire-and-forget callbacks.",
+  "2. `castor_chat`: Send a prompt to Gemini Web. Omit `chat_id` to start a new chat; provide `chat_id` to continue an existing chat. Supports `attachments` (local file paths), `inline_files` (line-sliced code blocks with per-chat SHA-256 deduplication), and `model` switching (Thinking/Pro models adaptively default to 180s timeout when `wait_timeout_sec` is omitted). Set `wait_for_completion: false` for async fire-and-forget callbacks.",
   "3. `castor_inspect`: Poll or resume an active, dispatched, timed-out, or human-approved turn (set `wait_until_idle_sec > 0`, e.g., 30-60).",
   "",
   "Status Handling (`completed`, `dispatched`, `needs_human_approval`, `timeout`, `error`):",
@@ -154,8 +177,9 @@ export function createCastorMcpServer(
           .number()
           .positive()
           .optional()
-          .default(90)
-          .describe("Maximum seconds to wait for completion (default 90)"),
+          .describe(
+            "Maximum seconds to wait for completion (default 90s; 180s for Thinking/Pro models when omitted)",
+          ),
         wait_for_completion: z
           .boolean()
           .optional()
@@ -170,6 +194,50 @@ export function createCastorMcpServer(
           .describe(
             "Close/reclaim the Gemini tab after markdown extraction completes while not in foreground (default false).",
           ),
+        attachments: z
+          .array(z.string().min(1))
+          .max(MAX_ATTACHMENT_COUNT)
+          .optional()
+          .describe(
+            "Optional local file paths (max 5) to attach/upload to Gemini Web.",
+          ),
+        inline_files: z
+          .array(
+            z.object({
+              path: z.string().min(1).describe("Local file path to inline"),
+              start_line: z
+                .number()
+                .int()
+                .positive()
+                .optional()
+                .describe("Optional 1-based inclusive start line"),
+              end_line: z
+                .number()
+                .int()
+                .positive()
+                .optional()
+                .describe("Optional 1-based inclusive end line"),
+              label: z
+                .string()
+                .min(1)
+                .max(200)
+                .optional()
+                .describe("Optional display label for the file header"),
+            }),
+          )
+          .max(MAX_INLINE_FILES)
+          .optional()
+          .describe(
+            "Optional local code/text files (or line slices) to inline into the prompt with per-chat SHA-256 deduplication.",
+          ),
+        model: z
+          .string()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe(
+            "Optional Gemini model label/mode to switch to before sending (e.g., 'Flash', 'Thinking', 'Pro').",
+          ),
       },
     },
     async ({
@@ -179,6 +247,9 @@ export function createCastorMcpServer(
       wait_timeout_sec,
       wait_for_completion,
       ephemeral,
+      attachments,
+      inline_files,
+      model,
     }) => {
       try {
         const shouldWait = wait_for_completion ?? true;
@@ -189,14 +260,33 @@ export function createCastorMcpServer(
             ? { accountIndex: account_index }
             : {}),
           timeoutMs: Math.round((wait_timeout_sec ?? 90) * 1000),
+          timeoutExplicit: wait_timeout_sec !== undefined,
           waitForCompletion: shouldWait,
           ...(ephemeral !== undefined ? { ephemeral } : {}),
+          ...(attachments !== undefined ? { attachments } : {}),
+          ...(inline_files !== undefined
+            ? {
+                inlineFiles: inline_files.map((f) => ({
+                  path: f.path,
+                  ...(f.start_line !== undefined
+                    ? { startLine: f.start_line }
+                    : {}),
+                  ...(f.end_line !== undefined ? { endLine: f.end_line } : {}),
+                  ...(f.label !== undefined ? { label: f.label } : {}),
+                })),
+              }
+            : {}),
+          ...(model !== undefined ? { model } : {}),
         });
 
         const payload = formatTurnPayload({
           chatId: result.chatId,
           url: result.url,
           title: result.title,
+          activeModel: result.activeModel,
+          modelSwitched: result.modelSwitched,
+          attachedFiles: result.attachedFiles,
+          inlineFileSummaries: result.inlineFileSummaries,
           state: result.state,
           previewText: result.previewText,
           markdown: result.markdown,
@@ -276,6 +366,7 @@ export function createCastorMcpServer(
           chatId: snapshot.chatId,
           url: snapshot.url,
           title: snapshot.title,
+          activeModel: snapshot.activeModel,
           state: snapshot.state,
           previewText: snapshot.previewText,
           markdown: snapshot.markdown,

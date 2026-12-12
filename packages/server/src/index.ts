@@ -3,11 +3,7 @@ import { loadConfig } from "./config.js";
 import { CastorDaemon } from "./daemon.js";
 import { startHttpMcpServer, startStdioMcpServer } from "./mcpServer.js";
 import { PolicyEngine } from "./policyEngine.js";
-import {
-  LocalDaemonBridge,
-  WsProxyBridge,
-  type CastorBridge,
-} from "./rpcBridge.js";
+import { ResilientCastorBridge } from "./rpcBridge.js";
 
 function isAddrInUseError(err: unknown): boolean {
   return (
@@ -22,33 +18,39 @@ async function main(): Promise<void> {
   const config = loadConfig({ argv: process.argv.slice(2) });
   const policyEngine = new PolicyEngine(config.policyPath);
 
-  let bridge: CastorBridge;
-  let daemon: CastorDaemon | null = null;
+  let leaderPort = config.wsPort;
+  const bridge = new ResilientCastorBridge({
+    host: config.wsHost,
+    port: config.wsPort,
+    role: "proxy",
+    version: config.serverVersion,
+    tryStartLeader: async () => {
+      const candidateDaemon = new CastorDaemon(config, policyEngine);
+      try {
+        await candidateDaemon.start();
+        leaderPort = candidateDaemon.getPort();
+        return candidateDaemon;
+      } catch (err) {
+        if (isAddrInUseError(err)) {
+          return null;
+        }
+        throw err;
+      }
+    },
+    onRoleChanged: (role) => {
+      if (role === "leader") {
+        console.error(
+          `[castor:main] Running as Leader Daemon on ws://${config.wsHost}:${leaderPort}`,
+        );
+      } else if (role === "proxy") {
+        console.error(
+          `[castor:main] Port ${config.wsPort} already in use; running as resilient WS Proxy Client`,
+        );
+      }
+    },
+  });
 
-  const candidateDaemon = new CastorDaemon(config, policyEngine);
-  try {
-    await candidateDaemon.start();
-    daemon = candidateDaemon;
-    bridge = new LocalDaemonBridge(daemon);
-    console.error(
-      `[castor:main] Running as Leader Daemon on ws://${config.wsHost}:${daemon.getPort()}`,
-    );
-  } catch (err) {
-    if (!isAddrInUseError(err)) {
-      throw err;
-    }
-    console.error(
-      `[castor:main] Port ${config.wsPort} already in use; starting as WS Proxy Client`,
-    );
-    const proxy = new WsProxyBridge({
-      host: config.wsHost,
-      port: config.wsPort,
-      role: "proxy",
-      version: config.serverVersion,
-    });
-    await proxy.connect();
-    bridge = proxy;
-  }
+  await bridge.start();
 
   let shutdownStarted = false;
   let closeHttpServer: (() => Promise<void>) | null = null;

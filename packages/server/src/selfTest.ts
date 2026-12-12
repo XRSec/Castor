@@ -8,12 +8,23 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { WebSocket } from "ws";
 import {
   EXTENSION_RELOAD_DELAY_MS,
+  InlineFileSummarySchema,
+  MAX_TURN_SNAPSHOT_ENTRIES,
+  MAX_TURN_SNAPSHOT_TEXT_BYTES,
   TurnState,
   TurnStateChangedPayloadSchema,
   WireMessageSchema,
+  type EncodedAttachment,
   type RpcRequest,
+  type TurnSnapshot,
   type WireMessage,
 } from "@castor/shared";
+import {
+  AttachmentError,
+  inferMimeType,
+  loadAndValidateAttachments,
+  validateSafeLocalPath,
+} from "./attachments.js";
 import {
   ChatHistoryStore,
   DEFAULT_RENAME_BASE_DELAY_MS,
@@ -29,8 +40,15 @@ import {
 } from "./mcpServer.js";
 import { KeyedMutex, NEW_CHAT_MUTEX_KEY } from "./mutex.js";
 import { PolicyEngine } from "./policyEngine.js";
+import { InlineFileDedupCache, sliceInlineFile } from "./inlineFiles.js";
 import { CRASH_RECOVERY_PAUSE_REASON, QueueStore } from "./queueStore.js";
-import { LocalDaemonBridge, WsProxyBridge } from "./rpcBridge.js";
+import {
+  LocalDaemonBridge,
+  ResilientCastorBridge,
+  WsProxyBridge,
+  computeReconnectDelayMs,
+} from "./rpcBridge.js";
+import { TurnSnapshotStore } from "./turnSnapshotStore.js";
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -729,7 +747,11 @@ async function connectMockExtension(
 async function testLeaderProxyAndMcpFlow(): Promise<void> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "castor-daemon-test-"));
   const historyPath = path.join(tmpDir, "chats.json");
-  const config = loadConfig({ overrides: { wsPort: 0, historyPath } });
+  const snapshotPath = path.join(tmpDir, "snapshots.json");
+  const queuePath = path.join(tmpDir, "queues.json");
+  const config = loadConfig({
+    overrides: { wsPort: 0, historyPath, snapshotPath, queuePath },
+  });
   const policyEngine = new PolicyEngine(config.policyPath);
 
   const leader = new CastorDaemon(config, policyEngine);
@@ -738,7 +760,9 @@ async function testLeaderProxyAndMcpFlow(): Promise<void> {
   assert.ok(port > 0, "Expected ephemeral WS port > 0");
 
   // Verify second daemon detects EADDRINUSE on the same port
-  const secondConfig = loadConfig({ overrides: { wsPort: port, historyPath } });
+  const secondConfig = loadConfig({
+    overrides: { wsPort: port, historyPath, snapshotPath, queuePath },
+  });
   const secondDaemon = new CastorDaemon(secondConfig, policyEngine);
   await assert.rejects(
     () => secondDaemon.start(),
@@ -1160,7 +1184,11 @@ async function testDaemonHistoryAndOfflineFindFallback(): Promise<void> {
     path.join(os.tmpdir(), "castor-daemon-history-test-"),
   );
   const historyPath = path.join(tmpDir, "chats.json");
-  const config = loadConfig({ overrides: { wsPort: 0, historyPath } });
+  const snapshotPath = path.join(tmpDir, "snapshots.json");
+  const queuePath = path.join(tmpDir, "queues.json");
+  const config = loadConfig({
+    overrides: { wsPort: 0, historyPath, snapshotPath, queuePath },
+  });
   const policyEngine = new PolicyEngine(config.policyPath);
   const daemon = new CastorDaemon(config, policyEngine);
 
@@ -1222,7 +1250,11 @@ async function testSessionObservationAndReconciliation(): Promise<void> {
     path.join(os.tmpdir(), "castor-session-observe-test-"),
   );
   const historyPath = path.join(tmpDir, "chats.json");
-  const config = loadConfig({ overrides: { wsPort: 0, historyPath } });
+  const snapshotPath = path.join(tmpDir, "snapshots.json");
+  const queuePath = path.join(tmpDir, "queues.json");
+  const config = loadConfig({
+    overrides: { wsPort: 0, historyPath, snapshotPath, queuePath },
+  });
   const policyEngine = new PolicyEngine(config.policyPath);
   const daemon = new CastorDaemon(config, policyEngine);
 
@@ -1344,7 +1376,11 @@ async function testSessionObservationAndReconciliation(): Promise<void> {
 async function testModulesACEphemeralCacheFindAndEvents(): Promise<void> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "castor-mod-ac-test-"));
   const historyPath = path.join(tmpDir, "chats.json");
-  const config = loadConfig({ overrides: { wsPort: 0, historyPath } });
+  const snapshotPath = path.join(tmpDir, "snapshots.json");
+  const queuePath = path.join(tmpDir, "queues.json");
+  const config = loadConfig({
+    overrides: { wsPort: 0, historyPath, snapshotPath, queuePath },
+  });
   const policyEngine = new PolicyEngine(config.policyPath);
   const daemon = new CastorDaemon(config, policyEngine);
 
@@ -1774,7 +1810,11 @@ async function testModulesACEphemeralCacheFindAndEvents(): Promise<void> {
 async function testModuleDAsyncDispatchAndHttp404(): Promise<void> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "castor-mod-d-test-"));
   const historyPath = path.join(tmpDir, "chats.json");
-  const config = loadConfig({ overrides: { wsPort: 0, historyPath } });
+  const snapshotPath = path.join(tmpDir, "snapshots.json");
+  const queuePath = path.join(tmpDir, "queues.json");
+  const config = loadConfig({
+    overrides: { wsPort: 0, historyPath, snapshotPath, queuePath },
+  });
   const policyEngine = new PolicyEngine(config.policyPath);
   const daemon = new CastorDaemon(config, policyEngine);
 
@@ -2202,7 +2242,11 @@ async function testReloadExtension(): Promise<void> {
     path.join(os.tmpdir(), "castor-reload-ext-test-"),
   );
   const historyPath = path.join(tmpDir, "chats.json");
-  const config = loadConfig({ overrides: { wsPort: 0, historyPath } });
+  const snapshotPath = path.join(tmpDir, "snapshots.json");
+  const queuePath = path.join(tmpDir, "queues.json");
+  const config = loadConfig({
+    overrides: { wsPort: 0, historyPath, snapshotPath, queuePath },
+  });
   const policyEngine = new PolicyEngine(config.policyPath);
   const daemon = new CastorDaemon(config, policyEngine);
 
@@ -2468,12 +2512,14 @@ async function testQueueStoreAndDaemonRpc(): Promise<void> {
     // 3. End-to-end Daemon WS RPC tests for daemon.queue*
     const daemonQueuePath = path.join(tmpDir, "daemon-queues.json");
     const daemonHistoryPath = path.join(tmpDir, "daemon-chats.json");
+    const daemonSnapshotPath = path.join(tmpDir, "daemon-snapshots.json");
     const daemonConfig = loadConfig({
       overrides: {
         wsPort: 0,
         policyPath: customPolicyPath,
         historyPath: daemonHistoryPath,
         queuePath: daemonQueuePath,
+        snapshotPath: daemonSnapshotPath,
       },
     });
     const daemon = new CastorDaemon(
@@ -2568,6 +2614,1438 @@ async function testQueueStoreAndDaemonRpc(): Promise<void> {
   }
 }
 
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 3000,
+  stepMs = 15,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return;
+    }
+    await delay(stepMs);
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+async function testTurnSnapshotStore(): Promise<void> {
+  assert.equal(MAX_TURN_SNAPSHOT_ENTRIES, 50);
+  assert.equal(MAX_TURN_SNAPSHOT_TEXT_BYTES, 200 * 1024);
+
+  const tmpDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "castor-snapshot-store-test-"),
+  );
+  const customPolicyPath = path.join(tmpDir, "policy.json");
+  fs.writeFileSync(customPolicyPath, JSON.stringify({ version: 1, rules: [] }));
+
+  try {
+    // 1. config.ts snapshotPath resolution (--policy anchor, --snapshot-path, CASTOR_SNAPSHOT_PATH)
+    const anchoredCfg = loadConfig({ argv: ["--policy", customPolicyPath] });
+    assert.equal(
+      anchoredCfg.snapshotPath,
+      path.join(tmpDir, ".castor-snapshots.json"),
+    );
+
+    const cliSnapPath = path.join(tmpDir, "cli-snapshots.json");
+    const cliCfg = loadConfig({
+      argv: ["--policy", customPolicyPath, "--snapshot-path", cliSnapPath],
+    });
+    assert.equal(cliCfg.snapshotPath, cliSnapPath);
+
+    const prevEnvSnap = process.env.CASTOR_SNAPSHOT_PATH;
+    const envSnapPath = path.join(tmpDir, "env-snapshots.json");
+    process.env.CASTOR_SNAPSHOT_PATH = envSnapPath;
+    try {
+      const envCfg = loadConfig({ argv: ["--policy", customPolicyPath] });
+      assert.equal(envCfg.snapshotPath, envSnapPath);
+    } finally {
+      if (prevEnvSnap === undefined) {
+        delete process.env.CASTOR_SNAPSHOT_PATH;
+      } else {
+        process.env.CASTOR_SNAPSHOT_PATH = prevEnvSnap;
+      }
+    }
+
+    // 2. Skip non-terminal states and pending chatIds; strip tabId
+    const storePath = path.join(tmpDir, ".castor-snapshots.json");
+    const store = new TurnSnapshotStore(storePath);
+
+    const makeSnapshot = (
+      overrides: Partial<TurnSnapshot> = {},
+    ): TurnSnapshot => ({
+      chatId: "chat-base",
+      tabId: 99,
+      url: "https://gemini.google.com/app/chat-base",
+      title: "Base Chat",
+      state: TurnState.IDLE,
+      previewText: "Preview text",
+      markdown: "# Lossless Markdown",
+      autoApprovedTools: [],
+      updatedAt: 1000,
+      ...overrides,
+    });
+
+    for (const nonTerminal of [
+      TurnState.DISPATCHING,
+      TurnState.STREAMING,
+      TurnState.WAITING_APPROVAL,
+      TurnState.EXECUTING_TOOL,
+      TurnState.NEEDS_HUMAN_APPROVAL,
+    ]) {
+      assert.equal(
+        store.upsert(makeSnapshot({ chatId: `skip-${nonTerminal}`, state: nonTerminal })),
+        undefined,
+      );
+    }
+
+    for (const pendingId of ["", "   ", "pending", "pending:42", "pending-42"]) {
+      assert.equal(
+        store.upsert(makeSnapshot({ chatId: pendingId, state: TurnState.IDLE })),
+        undefined,
+      );
+    }
+    assert.equal(store.list().length, 0);
+
+    const savedIdle = store.upsert(
+      makeSnapshot({ chatId: "idle-1", tabId: 404, updatedAt: 2000 }),
+    );
+    assert.ok(savedIdle);
+    assert.equal(savedIdle.tabId, undefined);
+    assert.equal(store.get("idle-1")?.tabId, undefined);
+
+    const savedError = store.upsert(
+      makeSnapshot({
+        chatId: "err-1",
+        tabId: 405,
+        state: TurnState.ERROR,
+        error: "Dispatch failed",
+        updatedAt: 2100,
+      }),
+    );
+    assert.ok(savedError);
+    assert.equal(savedError.state, TurnState.ERROR);
+    assert.equal(savedError.tabId, undefined);
+
+    // 3. UTF-8 byte-bounded truncation (> 200KB) without broken surrogate pairs
+    const oversizedMarkdown = "🚀中".repeat(50_000); // 50_000 * 7 = 350_000 UTF-8 bytes
+    const oversizedPreview = "🔥文".repeat(50_000);
+    assert.ok(Buffer.byteLength(oversizedMarkdown, "utf8") > MAX_TURN_SNAPSHOT_TEXT_BYTES);
+    const truncated = store.upsert(
+      makeSnapshot({
+        chatId: "huge-chat",
+        previewText: oversizedPreview,
+        markdown: oversizedMarkdown,
+        updatedAt: 2200,
+      }),
+    );
+    assert.ok(truncated);
+    assert.ok(
+      Buffer.byteLength(truncated.markdown ?? "", "utf8") <=
+        MAX_TURN_SNAPSHOT_TEXT_BYTES,
+    );
+    assert.ok(
+      Buffer.byteLength(truncated.previewText, "utf8") <=
+        MAX_TURN_SNAPSHOT_TEXT_BYTES,
+    );
+    assert.equal((truncated.markdown ?? "").includes("\uFFFD"), false);
+    assert.equal(truncated.previewText.includes("\uFFFD"), false);
+    // Verify clean surrogate boundaries by re-encoding roundtrip
+    assert.equal(
+      Buffer.from(truncated.markdown ?? "", "utf8").toString("utf8"),
+      truncated.markdown,
+    );
+
+    // 4. Max-50 cap sorted by updatedAt descending
+    store.clear();
+    assert.equal(store.list().length, 0);
+    for (let i = 1; i <= 55; i += 1) {
+      store.upsert(
+        makeSnapshot({
+          chatId: `cap-${i}`,
+          updatedAt: 1000 + i,
+        }),
+      );
+    }
+    const capped = store.list();
+    assert.equal(capped.length, MAX_TURN_SNAPSHOT_ENTRIES);
+    assert.equal(capped[0]?.chatId, "cap-55");
+    assert.equal(capped[49]?.chatId, "cap-6");
+    assert.equal(store.get("cap-1"), undefined);
+    assert.equal(store.get("cap-5"), undefined);
+
+    // Delete & reload persistence
+    assert.equal(store.delete("cap-55"), true);
+    assert.equal(store.delete("does-not-exist"), false);
+    assert.equal(store.list().length, 49);
+
+    const reloaded = new TurnSnapshotStore(storePath);
+    assert.equal(reloaded.list().length, 49);
+    assert.equal(reloaded.get("cap-55"), undefined);
+    assert.equal(reloaded.get("cap-54")?.tabId, undefined);
+
+    // 5. Corrupt JSON recovers gracefully to empty
+    const corruptPath = path.join(tmpDir, "corrupt-snapshots.json");
+    fs.writeFileSync(corruptPath, "{not-valid-json", "utf8");
+    const corruptStore = new TurnSnapshotStore(corruptPath);
+    assert.deepEqual(corruptStore.list(), []);
+
+    fs.writeFileSync(
+      corruptPath,
+      JSON.stringify({ version: 2, snapshots: [] }),
+      "utf8",
+    );
+    const badSchemaStore = new TurnSnapshotStore(corruptPath);
+    assert.deepEqual(badSchemaStore.list(), []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function testDaemonSnapshotRestartRecovery(): Promise<void> {
+  const tmpDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "castor-snapshot-restart-test-"),
+  );
+  const policyPath = path.join(tmpDir, "policy.json");
+  fs.writeFileSync(policyPath, JSON.stringify({ version: 1, rules: [] }));
+  const historyPath = path.join(tmpDir, "chats.json");
+  const queuePath = path.join(tmpDir, "queues.json");
+  const snapshotPath = path.join(tmpDir, ".castor-snapshots.json");
+
+  const cfg1 = loadConfig({
+    overrides: {
+      wsPort: 0,
+      policyPath,
+      historyPath,
+      queuePath,
+      snapshotPath,
+    },
+  });
+  const daemon1 = new CastorDaemon(cfg1, new PolicyEngine(policyPath));
+  await daemon1.start();
+
+  let ext1Ws: WebSocket | null = null;
+  let ext2Ws: WebSocket | null = null;
+  let daemon2: CastorDaemon | null = null;
+
+  const connectClosedTabExt = async (port: number) => {
+    const inspectCalls: Array<Record<string, unknown>> = [];
+    const openTabs = new Set<string>(["persisted-chat-1", "invalidated-chat-2"]);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    const sendWire = (msg: WireMessage) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(msg));
+      }
+    };
+
+    await new Promise<void>((resolve, reject) => {
+      ws.once("error", reject);
+      ws.once("open", () => {
+        sendWire({
+          type: "hello",
+          role: "extension",
+          clientId: "mock-ext-snapshot-restart",
+          version: "0.1.0",
+        });
+      });
+
+      ws.on("message", (data) => {
+        const msg = WireMessageSchema.parse(JSON.parse(data.toString("utf8")));
+        if (msg.type === "hello_ack") {
+          resolve();
+          return;
+        }
+        if (msg.type === "ping") {
+          sendWire({ type: "pong", timestamp: Date.now() });
+          return;
+        }
+        if (msg.type !== "rpc_request") {
+          return;
+        }
+        if (msg.method === "ext.sendPrompt") {
+          const p = msg.params as { chatId?: string; prompt: string };
+          const chatId = p.chatId ?? "persisted-chat-1";
+          openTabs.add(chatId);
+          sendWire({
+            type: "rpc_response",
+            id: msg.id,
+            ok: true,
+            result: {
+              chatId,
+              tabId: 801,
+              url: `https://gemini.google.com/app/${chatId}`,
+              accepted: true,
+            },
+          });
+          setTimeout(() => {
+            if (p.prompt.includes("ERR_TURN")) {
+              sendWire({
+                type: "event",
+                event: "turn_state_changed",
+                payload: {
+                  snapshot: {
+                    chatId,
+                    tabId: 801,
+                    url: `https://gemini.google.com/app/${chatId}`,
+                    state: TurnState.ERROR,
+                    previewText: "",
+                    autoApprovedTools: [],
+                    error: "Persisted terminal error",
+                    updatedAt: Date.now(),
+                  },
+                },
+              });
+              return;
+            }
+            sendWire({
+              type: "event",
+              event: "turn_state_changed",
+              payload: {
+                snapshot: {
+                  chatId,
+                  tabId: 801,
+                  url: `https://gemini.google.com/app/${chatId}`,
+                  title: `Title ${chatId}`,
+                  state: TurnState.IDLE,
+                  previewText: `Preview ${chatId}`,
+                  autoApprovedTools: [],
+                  updatedAt: Date.now(),
+                },
+              },
+            });
+          }, 15);
+          return;
+        }
+        if (msg.method === "ext.extractMarkdown") {
+          const p = msg.params as { chatId?: string; tabId?: number };
+          const chatId = p.chatId ?? "persisted-chat-1";
+          sendWire({
+            type: "rpc_response",
+            id: msg.id,
+            ok: true,
+            result: {
+              chatId,
+              tabId: p.tabId ?? 801,
+              markdown: `# Lossless ${chatId}\n\nPersisted across restart.`,
+              method: "dom_markdown",
+            },
+          });
+          return;
+        }
+        if (msg.method === "ext.inspectTurn") {
+          const p = msg.params as Record<string, unknown>;
+          inspectCalls.push(p);
+          const chatId = String(p.chatId ?? "");
+          if (!openTabs.has(chatId) && p.forceRefresh !== true) {
+            sendWire({
+              type: "rpc_response",
+              id: msg.id,
+              ok: false,
+              error: {
+                code: "TAB_NOT_FOUND",
+                message: `No open Gemini tab found for chat ${chatId}`,
+              },
+            });
+            return;
+          }
+          sendWire({
+            type: "rpc_response",
+            id: msg.id,
+            ok: true,
+            result: {
+              chatId,
+              tabId: 802,
+              url: `https://gemini.google.com/app/${chatId}`,
+              title: `Live Refreshed ${chatId}`,
+              state: TurnState.IDLE,
+              previewText: `Live preview ${chatId}`,
+              markdown: `# Live Refreshed ${chatId}`,
+              autoApprovedTools: [],
+              updatedAt: Date.now(),
+            },
+          });
+          return;
+        }
+        if (msg.method === "ext.findChats") {
+          sendWire({
+            type: "rpc_response",
+            id: msg.id,
+            ok: true,
+            result: {
+              chats: [
+                {
+                  chatId: "persisted-chat-1",
+                  title: "Title persisted-chat-1",
+                  url: "https://gemini.google.com/app/persisted-chat-1",
+                  isOpenTab: false,
+                },
+              ],
+              source: "mixed",
+            },
+          });
+        }
+      });
+    });
+
+    return { ws, openTabs, inspectCalls };
+  };
+
+  try {
+    const ext1 = await connectClosedTabExt(daemon1.getPort());
+    ext1Ws = ext1.ws;
+
+    // 1. Persist an IDLE chat with lossless markdown
+    const chat1 = await daemon1.handleCastorChat({
+      prompt: "Save lossless snapshot",
+      chatId: "persisted-chat-1",
+      timeoutMs: 5000,
+    });
+    assert.equal(chat1.state, TurnState.IDLE);
+    assert.equal(
+      chat1.markdown,
+      "# Lossless persisted-chat-1\n\nPersisted across restart.",
+    );
+
+    // 2. Persist a second IDLE chat then invalidate its cache via cache_invalidated
+    const chat2 = await daemon1.handleCastorChat({
+      prompt: "Save then invalidate",
+      chatId: "invalidated-chat-2",
+      timeoutMs: 5000,
+    });
+    assert.equal(chat2.state, TurnState.IDLE);
+
+    ext1Ws.send(
+      JSON.stringify({
+        type: "event",
+        event: "cache_invalidated",
+        payload: { chatId: "invalidated-chat-2", reason: "tab_reloaded" },
+      }),
+    );
+    await delay(25);
+
+    // 3. Persist an ERROR terminal turn
+    const errChat = await daemon1.handleCastorChat({
+      prompt: "ERR_TURN fail",
+      chatId: "persisted-err-3",
+      timeoutMs: 5000,
+    });
+    assert.equal(errChat.state, TurnState.ERROR);
+
+    // Close extension and restart daemon completely
+    ext1Ws.close();
+    ext1Ws = null;
+    await daemon1.stop();
+
+    const cfg2 = loadConfig({
+      overrides: {
+        wsPort: 0,
+        policyPath,
+        historyPath,
+        queuePath,
+        snapshotPath,
+      },
+    });
+    daemon2 = new CastorDaemon(cfg2, new PolicyEngine(policyPath));
+    await daemon2.start();
+
+    // 4. Offline inspect immediately after daemon2 startup recovers lossless markdown
+    const offlineInspect = await daemon2.handleCastorInspect({
+      chatId: "persisted-chat-1",
+      forceRefresh: false,
+    });
+    assert.equal(offlineInspect.fromCache, true);
+    assert.equal(offlineInspect.tabId, undefined);
+    assert.equal(
+      offlineInspect.markdown,
+      "# Lossless persisted-chat-1\n\nPersisted across restart.",
+    );
+
+    const offlineErrInspect = await daemon2.handleCastorInspect({
+      chatId: "persisted-err-3",
+      forceRefresh: false,
+    });
+    assert.equal(offlineErrInspect.fromCache, true);
+    assert.equal(offlineErrInspect.state, TurnState.ERROR);
+    assert.equal(offlineErrInspect.error, "Persisted terminal error");
+
+    // Invalidated chat must NOT be resurrected after restart
+    await assert.rejects(
+      () =>
+        daemon2!.handleCastorInspect({
+          chatId: "invalidated-chat-2",
+          forceRefresh: false,
+        }),
+      (err: unknown) =>
+        err instanceof DaemonRpcError && err.code === "EXTENSION_NOT_CONNECTED",
+    );
+
+    // 5. Connect extension with closed tabs: forceRefresh=false still hits cache without ext.inspectTurn
+    const ext2 = await connectClosedTabExt(daemon2.getPort());
+    ext2Ws = ext2.ws;
+    ext2.openTabs.clear(); // All tabs closed in browser
+
+    const bridge = new LocalDaemonBridge(daemon2, { stopDaemonOnClose: false });
+    const mcpServer = createCastorMcpServer(bridge, "0.1.0");
+    const mcpClient = new Client({
+      name: "snapshot-restart-client",
+      version: "0.1.0",
+    });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      mcpServer.connect(serverTransport),
+      mcpClient.connect(clientTransport),
+    ]);
+
+    try {
+      const mcpCached = await mcpClient.callTool({
+        name: "castor_inspect",
+        arguments: { chat_id: "persisted-chat-1", force_refresh: false },
+      });
+      const parsedCached = JSON.parse(extractToolText(mcpCached)) as {
+        status: string;
+        from_cache?: boolean;
+        markdown?: string;
+      };
+      assert.equal(parsedCached.status, "completed");
+      assert.equal(parsedCached.from_cache, true);
+      assert.equal(
+        parsedCached.markdown,
+        "# Lossless persisted-chat-1\n\nPersisted across restart.",
+      );
+      assert.equal(
+        ext2.inspectCalls.length,
+        0,
+        "Should serve hydrated snapshot cache without calling ext.inspectTurn",
+      );
+
+      // findChats marks hydrated closed snapshot as closed_cached
+      const found = await daemon2.handleCastorFindChats({ limit: 10 });
+      const persistedSummary = found.chats.find(
+        (c) => c.chatId === "persisted-chat-1",
+      );
+      assert.equal(persistedSummary?.status, "closed_cached");
+
+      // forceRefresh=true bypasses hydrated cache and calls ext.inspectTurn
+      const refreshed = await daemon2.handleCastorInspect({
+        chatId: "persisted-chat-1",
+        forceRefresh: true,
+      });
+      assert.equal(refreshed.fromCache, false);
+      assert.equal(refreshed.markdown, "# Live Refreshed persisted-chat-1");
+      assert.equal(ext2.inspectCalls.length, 1);
+    } finally {
+      await mcpClient.close();
+      await mcpServer.close();
+    }
+  } finally {
+    ext1Ws?.close();
+    ext2Ws?.close();
+    await daemon1.stop();
+    if (daemon2) {
+      await daemon2.stop();
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function testProxyBackoffAndResilientLeaderPromotion(): Promise<void> {
+  // 1. computeReconnectDelayMs backoff, cap, and bounded jitter assertions
+  assert.equal(
+    computeReconnectDelayMs(0, {
+      baseDelayMs: 500,
+      maxDelayMs: 30_000,
+      jitterRatio: 0,
+    }),
+    500,
+  );
+  assert.equal(
+    computeReconnectDelayMs(3, {
+      baseDelayMs: 500,
+      maxDelayMs: 30_000,
+      jitterRatio: 0,
+    }),
+    4000,
+  );
+  assert.equal(
+    computeReconnectDelayMs(10, {
+      baseDelayMs: 500,
+      maxDelayMs: 30_000,
+      jitterRatio: 0,
+    }),
+    30_000,
+  );
+  assert.equal(
+    computeReconnectDelayMs(2, {
+      baseDelayMs: 500,
+      maxDelayMs: 30_000,
+      jitterRatio: 0.2,
+      random: () => 0,
+    }),
+    1600,
+  );
+  assert.equal(
+    computeReconnectDelayMs(2, {
+      baseDelayMs: 500,
+      maxDelayMs: 30_000,
+      jitterRatio: 0.2,
+      random: () => 1,
+    }),
+    2400,
+  );
+  assert.equal(
+    computeReconnectDelayMs(20, {
+      baseDelayMs: 500,
+      maxDelayMs: 30_000,
+      jitterRatio: 0.2,
+      random: () => 1,
+    }),
+    30_000,
+  );
+
+  const tmpDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "castor-resilient-bridge-test-"),
+  );
+  const policyPath = path.join(tmpDir, "policy.json");
+  fs.writeFileSync(policyPath, JSON.stringify({ version: 1, rules: [] }));
+  const makeDaemonCfg = (wsPort: number) =>
+    loadConfig({
+      overrides: {
+        wsPort,
+        policyPath,
+        historyPath: path.join(tmpDir, "chats.json"),
+        queuePath: path.join(tmpDir, "queues.json"),
+        snapshotPath: path.join(tmpDir, "snapshots.json"),
+      },
+    });
+  const policyEngine = new PolicyEngine(policyPath);
+
+  const isAddrInUse = (err: unknown): boolean =>
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "EADDRINUSE";
+
+  // 2. WsProxyBridge disconnect -> exponential backoff retries -> reconnect to restarted daemon
+  const daemonA = new CastorDaemon(makeDaemonCfg(0), policyEngine);
+  await daemonA.start();
+  const proxyTestPort = daemonA.getPort();
+  let daemonB: CastorDaemon | null = null;
+
+  let disconnectCount = 0;
+  const failedAttempts: number[] = [];
+  const proxy = new WsProxyBridge({
+    host: "127.0.0.1",
+    port: proxyTestPort,
+    role: "proxy",
+    autoReconnect: true,
+    reconnectBaseDelayMs: 30,
+    reconnectMaxDelayMs: 120,
+    reconnectJitterRatio: 0,
+    onDisconnect: () => {
+      disconnectCount += 1;
+    },
+    onReconnectAttemptFailed: ({ attempt }) => {
+      failedAttempts.push(attempt);
+      return false;
+    },
+  });
+
+  try {
+    await proxy.connect();
+    assert.equal(proxy.isConnected(), true);
+    const s1 = await proxy.status();
+    assert.equal(s1.wsPort, proxyTestPort);
+
+    // Stop Daemon A and wait for at least 2 failed reconnect attempts
+    await daemonA.stop();
+    await waitForCondition(() => disconnectCount >= 1 && failedAttempts.length >= 2);
+    assert.deepEqual(failedAttempts.slice(0, 2), [1, 2]);
+
+    // Restart Daemon B on the same port; proxy reconnects and resets attempt counter
+    daemonB = new CastorDaemon(makeDaemonCfg(proxyTestPort), policyEngine);
+    await daemonB.start();
+    await waitForCondition(() => proxy.isConnected(), 3000, 15);
+    const s2 = await proxy.status();
+    assert.equal(s2.wsPort, proxyTestPort);
+
+    // Verify reconnectAttempt reset to 0 after hello_ack by bouncing once more
+    await daemonB.stop();
+    const countBeforeSecondBounce = failedAttempts.length;
+    await waitForCondition(() => failedAttempts.length > countBeforeSecondBounce);
+    assert.equal(failedAttempts[countBeforeSecondBounce], 1);
+  } finally {
+    await proxy.close();
+    await daemonA.stop();
+    if (daemonB) {
+      await daemonB.stop();
+    }
+  }
+
+  // 3. ResilientCastorBridge promotion from proxy -> leader + EADDRINUSE contention fallback
+  const leader1 = new CastorDaemon(makeDaemonCfg(0), policyEngine);
+  await leader1.start();
+  const sharedPort = leader1.getPort();
+
+  let leader2: CastorDaemon | null = null;
+  let tryStartCount = 0;
+
+  const resilient = new ResilientCastorBridge({
+    host: "127.0.0.1",
+    port: sharedPort,
+    role: "proxy",
+    reconnectBaseDelayMs: 35,
+    reconnectMaxDelayMs: 120,
+    reconnectJitterRatio: 0,
+    tryStartLeader: async () => {
+      tryStartCount += 1;
+      const candidate = new CastorDaemon(makeDaemonCfg(sharedPort), policyEngine);
+      try {
+        await candidate.start();
+        return candidate;
+      } catch (err) {
+        if (isAddrInUse(err)) {
+          return null;
+        }
+        throw err;
+      }
+    },
+  });
+
+  try {
+    await resilient.start();
+    assert.equal(resilient.getRole(), "proxy");
+    const initialStatus = await resilient.status();
+    assert.equal(initialStatus.wsPort, sharedPort);
+
+    // Contention case: Leader 1 exits, External Leader 2 immediately takes port -> resilient stays proxy & reconnects
+    await leader1.stop();
+    leader2 = new CastorDaemon(makeDaemonCfg(sharedPort), policyEngine);
+    await leader2.start();
+    await delay(120);
+    assert.equal(resilient.getRole(), "proxy");
+    const failoverProxyStatus = await resilient.status();
+    assert.equal(failoverProxyStatus.wsPort, sharedPort);
+
+    // Self-healing promotion case: External Leader 2 exits and port stays free -> resilient promotes to leader
+    await leader2.stop();
+    leader2 = null;
+    await waitForCondition(() => resilient.getRole() === "leader", 3000, 15);
+    assert.ok(tryStartCount >= 2);
+    const promotedStatus = await resilient.status();
+    assert.equal(promotedStatus.wsPort, sharedPort);
+
+    await resilient.close();
+    assert.equal(resilient.getRole(), "stopped");
+  } finally {
+    await resilient.close();
+    await leader1.stop();
+    if (leader2) {
+      await leader2.stop();
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function testAttachmentsAndConfig(): Promise<void> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "castor-attach-test-"));
+  const allowedDir = path.join(tmpDir, "allowed");
+  const outsideDir = path.join(tmpDir, "outside");
+  fs.mkdirSync(allowedDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  const prevEnvRoots = process.env.CASTOR_ATTACHMENT_ROOTS;
+  try {
+    process.env.CASTOR_ATTACHMENT_ROOTS = `${allowedDir}${path.delimiter}${outsideDir}`;
+    const envCfg = loadConfig();
+    assert.deepEqual(envCfg.attachmentAllowedRoots, [
+      path.resolve(allowedDir),
+      path.resolve(outsideDir),
+    ]);
+
+    const cliCfg = loadConfig({
+      argv: ["--attachment-root", allowedDir],
+    });
+    assert.deepEqual(cliCfg.attachmentAllowedRoots, [path.resolve(allowedDir)]);
+
+    const overrideCfg = loadConfig({
+      argv: ["--attachment-root", allowedDir],
+      overrides: { attachmentAllowedRoots: [outsideDir] },
+    });
+    assert.deepEqual(overrideCfg.attachmentAllowedRoots, [outsideDir]);
+  } finally {
+    if (prevEnvRoots === undefined) {
+      delete process.env.CASTOR_ATTACHMENT_ROOTS;
+    } else {
+      process.env.CASTOR_ATTACHMENT_ROOTS = prevEnvRoots;
+    }
+  }
+
+  try {
+    // Path validation security checks
+    assert.throws(() => validateSafeLocalPath(""), AttachmentError);
+    assert.throws(() => validateSafeLocalPath("foo\0bar.txt"), AttachmentError);
+    assert.throws(
+      () => validateSafeLocalPath(path.join(allowedDir, "missing.txt")),
+      AttachmentError,
+    );
+    assert.throws(() => validateSafeLocalPath(allowedDir), AttachmentError);
+
+    const sensitiveNames = [
+      ".env",
+      ".env.local",
+      "credentials.json",
+      "secret.pem",
+      "priv.key",
+      "cert.p12",
+      "id_rsa",
+    ];
+    for (const name of sensitiveNames) {
+      const p = path.join(allowedDir, name);
+      fs.writeFileSync(p, "SECRET=123", "utf8");
+      assert.throws(
+        () => validateSafeLocalPath(p, { allowedRoots: [allowedDir] }),
+        /ATTACHMENT_FORBIDDEN/,
+      );
+    }
+
+    const sshDir = path.join(allowedDir, ".ssh");
+    fs.mkdirSync(sshDir, { recursive: true });
+    const sshConfig = path.join(sshDir, "config");
+    fs.writeFileSync(sshConfig, "Host *", "utf8");
+    assert.throws(
+      () => validateSafeLocalPath(sshConfig, { allowedRoots: [allowedDir] }),
+      /ATTACHMENT_FORBIDDEN/,
+    );
+
+    const outsideFile = path.join(outsideDir, "outside.txt");
+    fs.writeFileSync(outsideFile, "outside", "utf8");
+    assert.throws(
+      () => validateSafeLocalPath(outsideFile, { allowedRoots: [allowedDir] }),
+      /PATH_NOT_ALLOWED/,
+    );
+
+    // Symlink pointing outside allowed root is also blocked
+    const symlinkOutside = path.join(allowedDir, "link-outside.txt");
+    fs.symlinkSync(outsideFile, symlinkOutside);
+    assert.throws(
+      () => validateSafeLocalPath(symlinkOutside, { allowedRoots: [allowedDir] }),
+      /PATH_NOT_ALLOWED/,
+    );
+
+    // Dangerous executable extension rejected by inferMimeType
+    assert.throws(() => inferMimeType("installer.exe"), /ATTACHMENT_FORBIDDEN/);
+    assert.equal(inferMimeType("photo.png"), "image/png");
+    assert.equal(inferMimeType("doc.pdf"), "application/pdf");
+    assert.equal(inferMimeType("code.ts"), "text/plain");
+    assert.equal(inferMimeType("data.json"), "application/json");
+
+    // Empty and oversized attachment limits
+    const emptyFile = path.join(allowedDir, "empty.txt");
+    fs.writeFileSync(emptyFile, "", "utf8");
+    assert.throws(
+      () => loadAndValidateAttachments([emptyFile], { allowedRoots: [allowedDir] }),
+      AttachmentError,
+    );
+
+    const validFile = path.join(allowedDir, "notes.txt");
+    fs.writeFileSync(validFile, "Hello Castor Attachment", "utf8");
+    assert.throws(
+      () =>
+        loadAndValidateAttachments([validFile], {
+          allowedRoots: [allowedDir],
+          maxFileBytes: 5,
+        }),
+      /exceeds limit/,
+    );
+    assert.throws(
+      () =>
+        loadAndValidateAttachments([validFile, validFile], {
+          allowedRoots: [allowedDir],
+          maxCount: 1,
+        }),
+      /Too many attachments/,
+    );
+
+    const loaded = loadAndValidateAttachments([validFile], {
+      allowedRoots: [allowedDir],
+    });
+    assert.deepEqual(loaded.displayNames, ["notes.txt"]);
+    assert.equal(loaded.encoded.length, 1);
+    assert.equal(loaded.encoded[0]?.mimeType, "text/plain");
+    assert.equal(
+      Buffer.from(loaded.encoded[0]!.base64, "base64").toString("utf8"),
+      "Hello Castor Attachment",
+    );
+
+    // Daemon integration: invalid attachment rejected, valid attachment forwarded
+    const policyPath = path.join(tmpDir, "policy.json");
+    fs.writeFileSync(policyPath, JSON.stringify({ version: 1, rules: [] }));
+    const cfg = loadConfig({
+      overrides: {
+        wsPort: 0,
+        policyPath,
+        historyPath: path.join(tmpDir, "chats.json"),
+        queuePath: path.join(tmpDir, "queues.json"),
+        snapshotPath: path.join(tmpDir, "snapshots.json"),
+        attachmentAllowedRoots: [allowedDir],
+      },
+    });
+    const daemon = new CastorDaemon(cfg, new PolicyEngine(policyPath));
+    await daemon.start();
+
+    const receivedSendPrompts: Array<{
+      attachments?: EncodedAttachment[];
+    }> = [];
+    const extWs = new WebSocket(`ws://127.0.0.1:${daemon.getPort()}`);
+    await new Promise<void>((resolve, reject) => {
+      extWs.once("error", reject);
+      extWs.once("open", () => {
+        extWs.send(
+          JSON.stringify({
+            type: "hello",
+            role: "extension",
+            clientId: "mock-ext-attach",
+            version: "0.1.0",
+          }),
+        );
+      });
+      extWs.on("message", (data) => {
+        const msg = WireMessageSchema.parse(JSON.parse(data.toString("utf8")));
+        if (msg.type === "hello_ack") {
+          resolve();
+          return;
+        }
+        if (msg.type === "rpc_request" && msg.method === "ext.sendPrompt") {
+          const p = msg.params as {
+            chatId?: string;
+            attachments?: EncodedAttachment[];
+          };
+          receivedSendPrompts.push({ attachments: p.attachments });
+          const chatId = p.chatId ?? "attach-chat-1";
+          extWs.send(
+            JSON.stringify({
+              type: "rpc_response",
+              id: msg.id,
+              ok: true,
+              result: {
+                chatId,
+                tabId: 77,
+                url: `https://gemini.google.com/app/${chatId}`,
+                accepted: true,
+                attachedCount: p.attachments?.length ?? 0,
+              },
+            }),
+          );
+          setTimeout(() => {
+            extWs.send(
+              JSON.stringify({
+                type: "event",
+                event: "turn_state_changed",
+                payload: {
+                  snapshot: {
+                    chatId,
+                    tabId: 77,
+                    url: `https://gemini.google.com/app/${chatId}`,
+                    state: TurnState.IDLE,
+                    previewText: "Attachment received.",
+                    autoApprovedTools: [],
+                    updatedAt: Date.now(),
+                  },
+                },
+              }),
+            );
+          }, 15);
+          return;
+        }
+        if (msg.type === "rpc_request" && msg.method === "ext.extractMarkdown") {
+          const p = msg.params as { chatId?: string; tabId?: number };
+          extWs.send(
+            JSON.stringify({
+              type: "rpc_response",
+              id: msg.id,
+              ok: true,
+              result: {
+                chatId: p.chatId ?? "attach-chat-1",
+                tabId: p.tabId ?? 77,
+                markdown: "Attachment received.",
+                method: "dom_markdown",
+              },
+            }),
+          );
+        }
+      });
+    });
+
+    try {
+      await assert.rejects(
+        () =>
+          daemon.handleCastorChat({
+            prompt: "Read env",
+            attachments: [path.join(allowedDir, ".env")],
+          }),
+        (err: unknown) =>
+          err instanceof DaemonRpcError && err.code === "INVALID_ATTACHMENT",
+      );
+
+      await assert.rejects(
+        () =>
+          daemon.handleCastorChat({
+            prompt: "Read outside",
+            attachments: [outsideFile],
+          }),
+        (err: unknown) =>
+          err instanceof DaemonRpcError && err.code === "INVALID_ATTACHMENT",
+      );
+
+      const okRes = await daemon.handleCastorChat({
+        prompt: "Inspect attached file",
+        attachments: [validFile],
+        timeoutMs: 5000,
+      });
+      assert.deepEqual(okRes.attachedFiles, ["notes.txt"]);
+      assert.equal(receivedSendPrompts.length, 1);
+      assert.equal(receivedSendPrompts[0]?.attachments?.length, 1);
+      assert.equal(receivedSendPrompts[0]?.attachments?.[0]?.name, "notes.txt");
+    } finally {
+      extWs.close();
+      await daemon.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function testInlineFilesAndDeduplication(): Promise<void> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "castor-inline-test-"));
+  const allowedDir = path.join(tmpDir, "workspace");
+  fs.mkdirSync(allowedDir, { recursive: true });
+
+  try {
+    const codeFile = path.join(allowedDir, "sample.ts");
+    fs.writeFileSync(
+      codeFile,
+      ["line 1", "line 2", "line 3", "line 4", "line 5"].join("\n") + "\n",
+      "utf8",
+    );
+    const emptyFile = path.join(allowedDir, "empty.ts");
+    fs.writeFileSync(emptyFile, "", "utf8");
+    const binaryFile = path.join(allowedDir, "bin.dat");
+    fs.writeFileSync(binaryFile, Buffer.from([0x41, 0x00, 0x42, 0x43]));
+    const envFile = path.join(allowedDir, ".env");
+    fs.writeFileSync(envFile, "TOKEN=abc", "utf8");
+
+    // Range validation, clamping, empty file, binary & secret rejection
+    assert.throws(
+      () => sliceInlineFile({ path: codeFile, startLine: 4, endLine: 2 }),
+      /startLine/,
+    );
+    assert.throws(() => sliceInlineFile({ path: binaryFile }), /Binary/);
+    assert.throws(() => sliceInlineFile({ path: envFile }), /ATTACHMENT_FORBIDDEN/);
+
+    const clamped = sliceInlineFile({ path: codeFile, startLine: 2, endLine: 99 });
+    assert.equal(clamped.startLine, 2);
+    assert.equal(clamped.endLine, 5);
+    assert.equal(clamped.slicedContent, "line 2\nline 3\nline 4\nline 5");
+
+    const cache = new InlineFileDedupCache();
+    const emptyPrep = cache.prepare(undefined, [{ path: emptyFile }]);
+    assert.equal(emptyPrep.summaries.length, 1);
+    InlineFileSummarySchema.parse(emptyPrep.summaries[0]);
+    assert.equal(emptyPrep.summaries[0]?.bytes, 0);
+    assert.equal(emptyPrep.summaries[0]?.status, "inlined");
+
+    // Daemon + pending -> real chatId migration + SHA-256 deduplication across turns
+    const policyPath = path.join(tmpDir, "policy.json");
+    fs.writeFileSync(policyPath, JSON.stringify({ version: 1, rules: [] }));
+    const cfg = loadConfig({
+      overrides: {
+        wsPort: 0,
+        policyPath,
+        historyPath: path.join(tmpDir, "chats.json"),
+        queuePath: path.join(tmpDir, "queues.json"),
+        snapshotPath: path.join(tmpDir, "snapshots.json"),
+        attachmentAllowedRoots: [allowedDir],
+      },
+    });
+    const daemon = new CastorDaemon(cfg, new PolicyEngine(policyPath));
+    await daemon.start();
+
+    const promptsSeen: string[] = [];
+    const extWs = new WebSocket(`ws://127.0.0.1:${daemon.getPort()}`);
+    await new Promise<void>((resolve, reject) => {
+      extWs.once("error", reject);
+      extWs.once("open", () => {
+        extWs.send(
+          JSON.stringify({
+            type: "hello",
+            role: "extension",
+            clientId: "mock-ext-inline",
+            version: "0.1.0",
+          }),
+        );
+      });
+      extWs.on("message", (data) => {
+        const msg = WireMessageSchema.parse(JSON.parse(data.toString("utf8")));
+        if (msg.type === "hello_ack") {
+          resolve();
+          return;
+        }
+        if (msg.type === "rpc_request" && msg.method === "ext.sendPrompt") {
+          const p = msg.params as { prompt: string; chatId?: string };
+          promptsSeen.push(p.prompt);
+          const isNew = !p.chatId;
+          const tempChatId = p.chatId ?? "pending-50";
+          extWs.send(
+            JSON.stringify({
+              type: "rpc_response",
+              id: msg.id,
+              ok: true,
+              result: {
+                chatId: tempChatId,
+                tabId: 50,
+                url: `https://gemini.google.com/app/${tempChatId}`,
+                accepted: true,
+              },
+            }),
+          );
+          setTimeout(() => {
+            const finalChatId = isNew ? "inline-real-50" : tempChatId;
+            if (isNew) {
+              extWs.send(
+                JSON.stringify({
+                  type: "event",
+                  event: "chat_id_assigned",
+                  payload: {
+                    oldChatId: tempChatId,
+                    chatId: finalChatId,
+                    tabId: 50,
+                    url: `https://gemini.google.com/app/${finalChatId}`,
+                  },
+                }),
+              );
+            }
+            extWs.send(
+              JSON.stringify({
+                type: "event",
+                event: "turn_state_changed",
+                payload: {
+                  snapshot: {
+                    chatId: finalChatId,
+                    tabId: 50,
+                    url: `https://gemini.google.com/app/${finalChatId}`,
+                    state: TurnState.IDLE,
+                    previewText: "Inline processed.",
+                    autoApprovedTools: [],
+                    updatedAt: Date.now(),
+                  },
+                },
+              }),
+            );
+          }, 15);
+          return;
+        }
+        if (msg.type === "rpc_request" && msg.method === "ext.extractMarkdown") {
+          const p = msg.params as { chatId?: string; tabId?: number };
+          extWs.send(
+            JSON.stringify({
+              type: "rpc_response",
+              id: msg.id,
+              ok: true,
+              result: {
+                chatId: p.chatId ?? "inline-real-50",
+                tabId: p.tabId ?? 50,
+                markdown: "Inline processed.",
+                method: "dom_markdown",
+              },
+            }),
+          );
+        }
+      });
+    });
+
+    try {
+      await assert.rejects(
+        () =>
+          daemon.handleCastorChat({
+            prompt: "Should fail",
+            inlineFiles: [{ path: envFile }],
+          }),
+        (err: unknown) =>
+          err instanceof DaemonRpcError && err.code === "INVALID_INLINE_FILE",
+      );
+
+      // Turn 1: new chat -> pending-50 -> migrated to inline-real-50
+      const turn1 = await daemon.handleCastorChat({
+        prompt: "Explain lines 2-4",
+        inlineFiles: [{ path: codeFile, startLine: 2, endLine: 4 }],
+        timeoutMs: 5000,
+      });
+      assert.equal(turn1.chatId, "inline-real-50");
+      assert.equal(turn1.inlineFileSummaries?.[0]?.status, "inlined");
+      assert.ok(promptsSeen[0]?.includes("### File: `sample.ts` (lines 2-4"));
+      assert.ok(promptsSeen[0]?.includes("line 2\nline 3\nline 4"));
+
+      // Turn 2: same chatId + unchanged slice -> deduplicated
+      const turn2 = await daemon.handleCastorChat({
+        prompt: "Follow up on same slice",
+        chatId: "inline-real-50",
+        inlineFiles: [{ path: codeFile, startLine: 2, endLine: 4 }],
+        timeoutMs: 5000,
+      });
+      assert.equal(turn2.inlineFileSummaries?.[0]?.status, "deduplicated");
+      assert.ok(
+        promptsSeen[1]?.includes("[Unchanged file context omitted: sample.ts"),
+      );
+      assert.equal(promptsSeen[1]?.includes("line 2\nline 3\nline 4"), false);
+
+      // Turn 3: modify file -> SHA-256 changes -> re-inlined
+      fs.writeFileSync(
+        codeFile,
+        ["line 1", "line 2 edited", "line 3", "line 4", "line 5"].join("\n") +
+          "\n",
+        "utf8",
+      );
+      const turn3 = await daemon.handleCastorChat({
+        prompt: "Check modified slice",
+        chatId: "inline-real-50",
+        inlineFiles: [{ path: codeFile, startLine: 2, endLine: 4 }],
+        timeoutMs: 5000,
+      });
+      assert.equal(turn3.inlineFileSummaries?.[0]?.status, "inlined");
+      assert.ok(promptsSeen[2]?.includes("line 2 edited"));
+    } finally {
+      extWs.close();
+      await daemon.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function testModelSwitchingAndAdaptiveTimeout(): Promise<void> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "castor-model-test-"));
+  const policyPath = path.join(tmpDir, "policy.json");
+  fs.writeFileSync(policyPath, JSON.stringify({ version: 1, rules: [] }));
+
+  const cfg = loadConfig({
+    overrides: {
+      wsPort: 0,
+      policyPath,
+      historyPath: path.join(tmpDir, "chats.json"),
+      queuePath: path.join(tmpDir, "queues.json"),
+      snapshotPath: path.join(tmpDir, "snapshots.json"),
+      defaultWaitTimeoutSec: 0.06,
+    },
+  });
+  const daemon = new CastorDaemon(cfg, new PolicyEngine(policyPath));
+  await daemon.start();
+
+  const seenModels: Array<string | undefined> = [];
+  const settledChats = new Set<string>();
+  const extWs = new WebSocket(`ws://127.0.0.1:${daemon.getPort()}`);
+  await new Promise<void>((resolve, reject) => {
+    extWs.once("error", reject);
+    extWs.once("open", () => {
+      extWs.send(
+        JSON.stringify({
+          type: "hello",
+          role: "extension",
+          clientId: "mock-ext-model",
+          version: "0.1.0",
+        }),
+      );
+    });
+    extWs.on("message", (data) => {
+      const msg = WireMessageSchema.parse(JSON.parse(data.toString("utf8")));
+      if (msg.type === "hello_ack") {
+        resolve();
+        return;
+      }
+      if (msg.type === "rpc_request" && msg.method === "ext.sendPrompt") {
+        const p = msg.params as { chatId?: string; model?: string };
+        seenModels.push(p.model);
+        const chatId = p.chatId ?? `model-chat-${seenModels.length}`;
+        const activeModel = p.model ?? "2.5 Flash";
+        settledChats.delete(chatId);
+        extWs.send(
+          JSON.stringify({
+            type: "rpc_response",
+            id: msg.id,
+            ok: true,
+            result: {
+              chatId,
+              tabId: 88,
+              url: `https://gemini.google.com/app/${chatId}`,
+              accepted: true,
+              activeModel,
+              modelSwitched: p.model !== undefined,
+            },
+          }),
+        );
+        // Settle after 130ms (> 60ms defaultWaitTimeoutSec, < 180s thinking timeout)
+        setTimeout(() => {
+          settledChats.add(chatId);
+          extWs.send(
+            JSON.stringify({
+              type: "event",
+              event: "turn_state_changed",
+              payload: {
+                snapshot: {
+                  chatId,
+                  tabId: 88,
+                  url: `https://gemini.google.com/app/${chatId}`,
+                  activeModel,
+                  state: TurnState.IDLE,
+                  previewText: `Answered with ${activeModel}`,
+                  autoApprovedTools: [],
+                  updatedAt: Date.now(),
+                },
+              },
+            }),
+          );
+        }, 130);
+        return;
+      }
+      if (msg.type === "rpc_request" && msg.method === "ext.extractMarkdown") {
+        const p = msg.params as { chatId?: string; tabId?: number };
+        extWs.send(
+          JSON.stringify({
+            type: "rpc_response",
+            id: msg.id,
+            ok: true,
+            result: {
+              chatId: p.chatId ?? "model-chat-1",
+              tabId: p.tabId ?? 88,
+              markdown: "Model reply markdown",
+              method: "dom_markdown",
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.type === "rpc_request" && msg.method === "ext.inspectTurn") {
+        const p = msg.params as { chatId?: string; tabId?: number };
+        const chatId = p.chatId ?? "model-chat-1";
+        const isSettled = settledChats.has(chatId);
+        extWs.send(
+          JSON.stringify({
+            type: "rpc_response",
+            id: msg.id,
+            ok: true,
+            result: {
+              chatId,
+              tabId: p.tabId ?? 88,
+              url: `https://gemini.google.com/app/${chatId}`,
+              activeModel: "2.5 Pro",
+              state: isSettled ? TurnState.IDLE : TurnState.STREAMING,
+              previewText: isSettled ? "Model inspect reply" : "Thinking...",
+              ...(isSettled ? { markdown: "Model reply markdown" } : {}),
+              autoApprovedTools: [],
+              updatedAt: Date.now(),
+            },
+          }),
+        );
+      }
+    });
+  });
+
+  const bridge = new WsProxyBridge({
+    host: "127.0.0.1",
+    port: daemon.getPort(),
+    role: "proxy",
+    autoReconnect: false,
+  });
+  await bridge.connect();
+
+  const mcpServer = createCastorMcpServer(bridge, "0.1.0");
+  const mcpClient = new Client({
+    name: "castor-model-selftest",
+    version: "0.1.0",
+  });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([
+    mcpServer.connect(serverTransport),
+    mcpClient.connect(clientTransport),
+  ]);
+
+  try {
+    // 1. Non-thinking model with omitted timeoutMs uses daemon base timeout (60ms) -> times out
+    const flashTimeoutRes = await bridge.chat({
+      prompt: "Quick flash prompt",
+      chatId: "flash-timeout-chat",
+      model: "2.5 Flash",
+    });
+    assert.equal(flashTimeoutRes.state, TurnState.STREAMING);
+    await delay(100);
+
+    // 2. Thinking/Pro model with omitted timeoutMs adapts 60ms -> 180s -> completes cleanly
+    const proBridgeRes = await bridge.chat({
+      prompt: "Deep reasoning via bridge",
+      chatId: "pro-bridge-chat",
+      model: "2.5 Pro",
+    });
+    assert.equal(proBridgeRes.state, TurnState.IDLE);
+    assert.equal(proBridgeRes.activeModel, "2.5 Pro");
+    assert.equal(proBridgeRes.modelSwitched, true);
+
+    // 3. Thinking/Pro model via MCP with omitted wait_timeout_sec adapts cleanly & reports snake_case fields
+    const proAdaptiveCall = await mcpClient.callTool({
+      name: "castor_chat",
+      arguments: {
+        prompt: "Deep reasoning prompt",
+        chat_id: "pro-adaptive-chat",
+        model: "2.5 Pro",
+      },
+    });
+    const proPayload = JSON.parse(extractToolText(proAdaptiveCall)) as {
+      status: string;
+      chat_id: string;
+      active_model?: string;
+      model_switched?: boolean;
+    };
+    assert.equal(proPayload.status, "completed");
+    assert.equal(proPayload.chat_id, "pro-adaptive-chat");
+    assert.equal(proPayload.active_model, "2.5 Pro");
+    assert.equal(proPayload.model_switched, true);
+
+    // 4. castor_inspect reports active_model
+    const inspectProCall = await mcpClient.callTool({
+      name: "castor_inspect",
+      arguments: { chat_id: "pro-adaptive-chat" },
+    });
+    const inspectProPayload = JSON.parse(extractToolText(inspectProCall)) as {
+      status: string;
+      active_model?: string;
+    };
+    assert.equal(inspectProPayload.status, "completed");
+    assert.equal(inspectProPayload.active_model, "2.5 Pro");
+
+    // 5. Explicit wait_timeout_sec on Thinking/Pro model is honored (50ms -> times out)
+    const explicitTimeoutCall = await mcpClient.callTool({
+      name: "castor_chat",
+      arguments: {
+        prompt: "Explicit short timeout on Pro",
+        chat_id: "pro-explicit-timeout-chat",
+        model: "2.5 Pro",
+        wait_timeout_sec: 0.05,
+      },
+    });
+    const explicitPayload = JSON.parse(extractToolText(explicitTimeoutCall)) as {
+      status: string;
+    };
+    assert.equal(explicitPayload.status, "timeout");
+    assert.deepEqual(seenModels, ["2.5 Flash", "2.5 Pro", "2.5 Pro", "2.5 Pro"]);
+  } finally {
+    await mcpClient.close();
+    await mcpServer.close();
+    await bridge.close();
+    extWs.close();
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
   await testPolicyEngine();
   console.error("[selfTest] PASS policyEngine");
@@ -2581,6 +4059,9 @@ async function main(): Promise<void> {
   await testChatHistoryRenameRetry();
   console.error("[selfTest] PASS chatHistoryRenameRetry");
 
+  await testTurnSnapshotStore();
+  console.error("[selfTest] PASS turnSnapshotStore");
+
   await testReloadExtension();
   console.error("[selfTest] PASS reloadExtension");
 
@@ -2589,6 +4070,9 @@ async function main(): Promise<void> {
 
   await testDaemonHistoryAndOfflineFindFallback();
   console.error("[selfTest] PASS daemonHistoryAndOfflineFindFallback");
+
+  await testDaemonSnapshotRestartRecovery();
+  console.error("[selfTest] PASS daemonSnapshotRestartRecovery");
 
   await testSessionObservationAndReconciliation();
   console.error("[selfTest] PASS sessionObservationAndReconciliation");
@@ -2601,6 +4085,18 @@ async function main(): Promise<void> {
 
   await testModuleDAsyncDispatchAndHttp404();
   console.error("[selfTest] PASS moduleDAsyncDispatchAndHttp404");
+
+  await testProxyBackoffAndResilientLeaderPromotion();
+  console.error("[selfTest] PASS proxyBackoffAndResilientLeaderPromotion");
+
+  await testAttachmentsAndConfig();
+  console.error("[selfTest] PASS attachmentsAndConfig");
+
+  await testInlineFilesAndDeduplication();
+  console.error("[selfTest] PASS inlineFilesAndDeduplication");
+
+  await testModelSwitchingAndAdaptiveTimeout();
+  console.error("[selfTest] PASS modelSwitchingAndAdaptiveTimeout");
 
   console.error("[selfTest] ALL TESTS PASSED");
 }

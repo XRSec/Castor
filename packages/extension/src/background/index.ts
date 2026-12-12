@@ -439,6 +439,10 @@ async function handleSendPrompt(
             {
               type: "castor:sendPrompt",
               prompt: params.prompt,
+              ...(params.attachments !== undefined
+                ? { attachments: params.attachments }
+                : {}),
+              ...(params.model !== undefined ? { model: params.model } : {}),
             },
           );
         } catch (err) {
@@ -507,6 +511,10 @@ async function handleSendPrompt(
       resp = await sendTabMessage<SendPromptContentResponse>(resolved.tabId, {
         type: "castor:sendPrompt",
         prompt: params.prompt,
+        ...(params.attachments !== undefined
+          ? { attachments: params.attachments }
+          : {}),
+        ...(params.model !== undefined ? { model: params.model } : {}),
       });
     } catch (err) {
       if (tabPool.getTabState(resolved.tabId) === TurnState.DISPATCHING) {
@@ -545,6 +553,15 @@ async function handleSendPrompt(
       tabId: resolved.tabId,
       url: latestUrl,
       accepted: true,
+      ...(resp.activeModel !== undefined
+        ? { activeModel: resp.activeModel }
+        : {}),
+      ...(resp.modelSwitched !== undefined
+        ? { modelSwitched: resp.modelSwitched }
+        : {}),
+      ...(resp.attachedCount !== undefined
+        ? { attachedCount: resp.attachedCount }
+        : {}),
     };
   } finally {
     if (resolvedTabId !== undefined) {

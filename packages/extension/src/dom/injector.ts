@@ -1,4 +1,7 @@
+import type { EncodedAttachment } from "@castor/shared";
 import { dismissNoticeDialogsIfNeeded } from "../content/noticeDialog.js";
+import { injectAttachments } from "./attachmentInjector.js";
+import { readActiveModel, switchActiveModel } from "./modelSwitcher.js";
 import {
   isVisibleElement,
   queryProbe,
@@ -22,6 +25,17 @@ const MUTATION_ATTRIBUTE_FILTER = [
 
 export interface InjectPromptOptions {
   preserveDraft?: boolean;
+  attachments?: EncodedAttachment[];
+  model?: string;
+  chipWaitMs?: number;
+}
+
+export interface InjectPromptResult {
+  ok: boolean;
+  error?: string;
+  activeModel?: string;
+  modelSwitched?: boolean;
+  attachedCount?: number;
 }
 
 function isDocumentUnfocusedOrHidden(): boolean {
@@ -504,15 +518,54 @@ async function triggerPromptSubmit(
 export async function injectAndSendPrompt(
   prompt: string,
   options?: InjectPromptOptions,
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<InjectPromptResult> {
   await dismissNoticeDialogsIfNeeded();
+
+  let activeModel = readActiveModel();
+  let modelSwitched = false;
+  if (options?.model) {
+    const switchRes = await switchActiveModel(options.model);
+    if (!switchRes.ok) {
+      return {
+        ok: false,
+        error: switchRes.error ?? "Failed to switch model",
+        ...(switchRes.activeModel !== undefined
+          ? { activeModel: switchRes.activeModel }
+          : {}),
+        modelSwitched: false,
+      };
+    }
+    activeModel = switchRes.activeModel ?? activeModel;
+    modelSwitched = switchRes.switched;
+  }
 
   const editorHost = await waitForInputEditor(EDITOR_WAIT_MS);
   if (!editorHost) {
     return {
       ok: false,
       error: "Could not locate Gemini input editor",
+      ...(activeModel !== undefined ? { activeModel } : {}),
+      ...(options?.model !== undefined ? { modelSwitched } : {}),
     };
+  }
+
+  let attachedCount: number | undefined;
+  if (options?.attachments && options.attachments.length > 0) {
+    const attRes = await injectAttachments(
+      options.attachments,
+      options.chipWaitMs !== undefined
+        ? { chipWaitMs: options.chipWaitMs }
+        : undefined,
+    );
+    if (!attRes.ok) {
+      return {
+        ok: false,
+        error: attRes.error ?? "Failed to inject attachments",
+        ...(activeModel !== undefined ? { activeModel } : {}),
+        ...(options?.model !== undefined ? { modelSwitched } : {}),
+      };
+    }
+    attachedCount = attRes.attachedCount;
   }
 
   const target = resolveEditableElement(editorHost);
@@ -530,5 +583,10 @@ export async function injectAndSendPrompt(
   } else if (!submitResult.ok && shouldPreserveDraft) {
     await restoreCurrentEditorText(savedDraft);
   }
-  return submitResult;
+  return {
+    ...submitResult,
+    ...(activeModel !== undefined ? { activeModel } : {}),
+    ...(options?.model !== undefined ? { modelSwitched } : {}),
+    ...(attachedCount !== undefined ? { attachedCount } : {}),
+  };
 }

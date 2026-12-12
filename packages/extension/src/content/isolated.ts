@@ -902,9 +902,17 @@ declare global {
           case "castor:sendPrompt": {
             autoScroll?.forceScrollToBottom("send_prompt");
             void fsm
-              .dispatchPromptWithAck(message.prompt, injectAndSendPrompt)
+              .dispatchPromptWithAck(message.prompt, injectAndSendPrompt, {
+                ...(message.attachments !== undefined
+                  ? { attachments: message.attachments }
+                  : {}),
+                ...(message.model !== undefined
+                  ? { model: message.model }
+                  : {}),
+              })
               .then((result) => {
-                sendResponse(result);
+                const response: SendPromptContentResponse = result;
+                sendResponse(response);
               });
             return true;
           }

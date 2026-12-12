@@ -626,6 +626,65 @@ async function run(): Promise<void> {
   assertEqual(sendBtn.clickCount, 1, "Send button clicked once after transient stopButton cleared");
   assertEqual(MockMutationObserver.activeCount, 0, "Zero observer leaks after transient stopButton");
 
+  // 12. A-9: injectAndSendPrompt with model (already_active) + attachments
+  {
+    MockMutationObserver.resetStats();
+    editorPresent = true;
+    stopVisible = false;
+    editor = new MockNode("div", {
+      contenteditable: "true",
+      role: "textbox",
+    });
+    sendBtn = new MockButton({ "aria-label": "发送" });
+    const modelBtn = new MockButton({
+      "data-test-id": "bard-mode-menu-button",
+    });
+    modelBtn.textContent = "2.5 Flash keyboard_arrow_down";
+    const fileInput = new MockNode("input", { type: "file" });
+    const docShim = globalThis.document as unknown as {
+      querySelectorAll: (s: string) => unknown[];
+    };
+    const prevQsa = docShim.querySelectorAll;
+    docShim.querySelectorAll = (selector: string) => {
+      if (selector === '[data-test-id="bard-mode-menu-button"]') {
+        return [modelBtn];
+      }
+      if (selector === 'input[type="file"]') {
+        return [fileInput];
+      }
+      return prevQsa(selector);
+    };
+
+    const a9Res = await injectAndSendPrompt("Analyze attached file", {
+      model: "fast",
+      attachments: [
+        {
+          name: "sample.txt",
+          mimeType: "text/plain",
+          base64: "SGVsbG8=",
+          sizeBytes: 5,
+        },
+      ],
+      chipWaitMs: 0,
+    });
+    assertTrue(a9Res.ok, "A-9 injectAndSendPrompt with model + attachment should succeed");
+    assertEqual(a9Res.activeModel, "2.5 Flash", "Should report activeModel");
+    assertEqual(a9Res.modelSwitched, false, "already_active should report modelSwitched: false");
+    assertEqual(a9Res.attachedCount, 1, "Should report attachedCount: 1");
+    assertEqual(sendBtn.clickCount, 1, "Send button should be clicked once");
+
+    // 13. A-9: Fails fast when requested model is unavailable/not_found
+    const prevBtnClick = sendBtn.clickCount;
+    const missingModelRes = await injectAndSendPrompt("Should not send", {
+      model: "NonExistentModel",
+    });
+    assertEqual(missingModelRes.ok, false, "Missing model should fail fast");
+    assertEqual(missingModelRes.modelSwitched, false, "modelSwitched should be false on failure");
+    assertEqual(sendBtn.clickCount, prevBtnClick, "Send button must not be clicked on model failure");
+
+    docShim.querySelectorAll = prevQsa;
+  }
+
   console.log("[injector.test] PASS");
 }
 

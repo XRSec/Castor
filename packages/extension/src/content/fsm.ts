@@ -8,11 +8,13 @@ import {
   TurnState,
   parseGeminiUrl,
   type AutoApprovedToolLog,
+  type EncodedAttachment,
   type PendingApprovalInfo,
   type TurnSnapshot,
   type TurnState as TurnStateType,
 } from "@castor/shared";
 import { extractLatestMarkdown, readPreviewText } from "../dom/extractor.js";
+import { readActiveModel } from "../dom/modelSwitcher.js";
 import {
   PROBE_SELECTORS,
   hasResponseFooterComplete,
@@ -48,10 +50,24 @@ const AUTO_CONTINUE_STOP_CLEAR_STEP_MS = 50;
 const AUTO_CONTINUE_INJECT_MAX_ATTEMPTS = 3;
 const AUTO_CONTINUE_INJECT_RETRY_DELAY_MS = 120;
 
+export interface PromptInjectorOptions {
+  preserveDraft?: boolean;
+  attachments?: EncodedAttachment[];
+  model?: string;
+}
+
+export interface PromptInjectorResult {
+  ok: boolean;
+  error?: string;
+  activeModel?: string;
+  modelSwitched?: boolean;
+  attachedCount?: number;
+}
+
 export type PromptInjector = (
   prompt: string,
-  options?: { preserveDraft?: boolean },
-) => Promise<{ ok: boolean; error?: string }>;
+  options?: PromptInjectorOptions,
+) => Promise<PromptInjectorResult>;
 
 export interface DispatchOptions {
   preserveReloadAttempted?: boolean;
@@ -61,6 +77,8 @@ export interface DispatchOptions {
   baselineUserQueryCount?: number;
   isAutoContinue?: boolean;
   preserveDraft?: boolean;
+  attachments?: EncodedAttachment[];
+  model?: string;
 }
 
 export interface ReconcileTimingOptions {
@@ -617,7 +635,7 @@ export class TurnFsmController {
     prompt: string,
     injector: PromptInjector,
     options?: DispatchOptions,
-  ): Promise<{ ok: boolean; error?: string }> {
+  ): Promise<PromptInjectorResult> {
     const gen = ++this.dispatchGeneration;
     const currentResponses = queryAllProbe("modelResponses").count;
     const currentUserQueries = queryAllProbe("userQueries").count;
@@ -666,9 +684,18 @@ export class TurnFsmController {
 
     this.transitionTo(TurnState.DISPATCHING);
 
-    const injectorOptions = options?.preserveDraft
-      ? { preserveDraft: true }
-      : undefined;
+    const firstInjectorOptions: PromptInjectorOptions | undefined =
+      options?.preserveDraft || options?.attachments || options?.model
+        ? {
+            ...(options.preserveDraft ? { preserveDraft: true } : {}),
+            ...(options.attachments
+              ? { attachments: options.attachments }
+              : {}),
+            ...(options.model ? { model: options.model } : {}),
+          }
+        : undefined;
+    const retryInjectorOptions: PromptInjectorOptions | undefined =
+      options?.preserveDraft ? { preserveDraft: true } : undefined;
 
     if (options?.isAutoContinue) {
       this.awaitingPreInjectStopClear = true;
@@ -696,7 +723,7 @@ export class TurnFsmController {
       gen,
       prompt,
       injector,
-      injectorOptions,
+      firstInjectorOptions,
       Boolean(options?.isAutoContinue),
     );
     if (injectOutcome.aborted === "superseded") {
@@ -723,11 +750,31 @@ export class TurnFsmController {
       this.clearPersistedWatchdogState();
       this.error = firstResult.error ?? "Failed to inject and send prompt";
       this.transitionTo(TurnState.ERROR);
-      return { ok: false, error: this.error };
+      return {
+        ok: false,
+        error: this.error,
+        ...(firstResult.activeModel !== undefined
+          ? { activeModel: firstResult.activeModel }
+          : {}),
+        ...(firstResult.modelSwitched !== undefined
+          ? { modelSwitched: firstResult.modelSwitched }
+          : {}),
+      };
     }
 
-    void this.runDispatchRetryLoop(gen, prompt, injector, injectorOptions);
-    return { ok: true };
+    void this.runDispatchRetryLoop(gen, prompt, injector, retryInjectorOptions);
+    return {
+      ok: true,
+      ...(firstResult.activeModel !== undefined
+        ? { activeModel: firstResult.activeModel }
+        : {}),
+      ...(firstResult.modelSwitched !== undefined
+        ? { modelSwitched: firstResult.modelSwitched }
+        : {}),
+      ...(firstResult.attachedCount !== undefined
+        ? { attachedCount: firstResult.attachedCount }
+        : {}),
+    };
   }
 
   private async waitForStopButtonToClear(
@@ -760,14 +807,14 @@ export class TurnFsmController {
     gen: number,
     prompt: string,
     injector: PromptInjector,
-    injectorOptions: { preserveDraft?: boolean } | undefined,
+    injectorOptions: PromptInjectorOptions | undefined,
     isAutoContinue: boolean,
   ): Promise<{
-    result: { ok: boolean; error?: string };
+    result: PromptInjectorResult;
     aborted?: "superseded" | "drifted";
   }> {
     const maxAttempts = isAutoContinue ? AUTO_CONTINUE_INJECT_MAX_ATTEMPTS : 1;
-    let lastResult: { ok: boolean; error?: string } = {
+    let lastResult: PromptInjectorResult = {
       ok: false,
       error: "Failed to inject and send prompt",
     };
@@ -1229,11 +1276,13 @@ export class TurnFsmController {
           : `https://gemini.google.com/app/${pinnedChatId}`))
       : parsed.canonicalUrl;
     const title = getCleanPageTitle(chatId === "pending" ? undefined : chatId);
+    const activeModel = readActiveModel();
 
     return {
       chatId,
       url,
       ...(title ? { title } : {}),
+      ...(activeModel ? { activeModel } : {}),
       state: this.state,
       previewText: readPreviewText(),
       ...(this.extractedMarkdown !== undefined
@@ -1256,7 +1305,7 @@ export class TurnFsmController {
     gen: number,
     prompt: string,
     injector: PromptInjector,
-    injectorOptions?: { preserveDraft?: boolean },
+    injectorOptions?: PromptInjectorOptions,
   ): Promise<void> {
     for (let retry = 0; retry <= MAX_DISPATCH_RETRIES; retry++) {
       if (

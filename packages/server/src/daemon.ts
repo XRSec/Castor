@@ -21,9 +21,11 @@ import {
   HEARTBEAT_INTERVAL_MS,
   HelloMessageSchema,
   SessionObservedPayloadSchema,
+  THINKING_MODEL_DEFAULT_TIMEOUT_SEC,
   TurnState,
   TurnStateChangedPayloadSchema,
   WireMessageSchema,
+  isThinkingOrDeepModel,
   type AutoApprovedToolLog,
   type CastorChatParams,
   type CastorChatResult,
@@ -40,6 +42,7 @@ import {
   type ChatSummary,
   type ChatSummaryStatus,
   type ClientRole,
+  type EncodedAttachment,
   type EventMessage,
   type ExtDebugDumpDomResult,
   type ExtExtractMarkdownResult,
@@ -48,6 +51,7 @@ import {
   type ExtReleaseTabResult,
   type ExtReloadExtensionResult,
   type ExtSendPromptResult,
+  type InlineFileSummary,
   type RpcError,
   type RpcMethod,
   type RpcRequest,
@@ -56,11 +60,17 @@ import {
   type TurnState as TurnStateType,
   type WireMessage,
 } from "@castor/shared";
+import { loadAndValidateAttachments } from "./attachments.js";
 import { ChatHistoryStore } from "./chatHistoryStore.js";
 import type { CastorServerConfig } from "./config.js";
+import {
+  InlineFileDedupCache,
+  type PreparedInlineFiles,
+} from "./inlineFiles.js";
 import { KeyedMutex, NEW_CHAT_MUTEX_KEY } from "./mutex.js";
 import type { PolicyEngine } from "./policyEngine.js";
 import { QueueStore } from "./queueStore.js";
+import { TurnSnapshotStore } from "./turnSnapshotStore.js";
 
 function isPendingChatId(chatId: string): boolean {
   const trimmed = chatId.trim();
@@ -153,6 +163,7 @@ export class CastorDaemon {
   private readonly policyEngine: PolicyEngine;
   private readonly chatHistory: ChatHistoryStore;
   private readonly queueStore: QueueStore;
+  private readonly turnSnapshotStore: TurnSnapshotStore;
   private readonly mutex = new KeyedMutex();
   private readonly startedAt = Date.now();
 
@@ -171,6 +182,7 @@ export class CastorDaemon {
   private readonly autoApprovedLogs = new Map<string, AutoApprovedToolLog[]>();
   private readonly chatIdAliases = new Map<string, string>();
   private readonly turnWaiters = new Map<string, Set<TurnWaiter>>();
+  private readonly inlineFileCache = new InlineFileDedupCache();
   private eventSeq = 0;
 
   constructor(config: CastorServerConfig, policyEngine: PolicyEngine) {
@@ -178,7 +190,35 @@ export class CastorDaemon {
     this.policyEngine = policyEngine;
     this.chatHistory = new ChatHistoryStore(config.historyPath);
     this.queueStore = new QueueStore(config.queuePath);
+    this.turnSnapshotStore = new TurnSnapshotStore(config.snapshotPath);
     this.actualPort = config.wsPort;
+    this.hydrateTurnSnapshots();
+  }
+
+  private hydrateTurnSnapshots(): void {
+    for (const snapshot of this.turnSnapshotStore.list()) {
+      const sanitized: TurnSnapshot = { ...snapshot };
+      delete sanitized.tabId;
+      this.eventSeq += 1;
+      this.turns.set(sanitized.chatId, {
+        seq: this.eventSeq,
+        snapshot: sanitized,
+      });
+      if (sanitized.autoApprovedTools.length > 0) {
+        this.autoApprovedLogs.set(sanitized.chatId, [
+          ...sanitized.autoApprovedTools,
+        ]);
+      }
+    }
+  }
+
+  private persistIfTerminalSnapshot(snapshot: TurnSnapshot): void {
+    if (
+      snapshot.state === TurnState.IDLE ||
+      snapshot.state === TurnState.ERROR
+    ) {
+      this.turnSnapshotStore.upsert(snapshot);
+    }
   }
 
   getPort(): number {
@@ -565,6 +605,7 @@ export class CastorDaemon {
                 [params.log],
               ),
             };
+            this.persistIfTerminalSnapshot(stored.snapshot);
           }
           sendOk({ recorded: true });
           return;
@@ -762,10 +803,16 @@ export class CastorDaemon {
     if (msg.event === "turn_state_changed") {
       const payload = TurnStateChangedPayloadSchema.parse(msg.payload);
       const canonicalChatId = this.resolveChatAlias(payload.snapshot.chatId);
+      const existingSnapshot = this.turns.get(canonicalChatId)?.snapshot;
       const logs = this.autoApprovedLogs.get(canonicalChatId) ?? [];
+      const mergedActiveModel =
+        payload.snapshot.activeModel ?? existingSnapshot?.activeModel;
       const mergedSnapshot: TurnSnapshot = {
         ...payload.snapshot,
         chatId: canonicalChatId,
+        ...(mergedActiveModel !== undefined
+          ? { activeModel: mergedActiveModel }
+          : {}),
         autoApprovedTools: mergeAutoApprovedTools(
           logs,
           payload.snapshot.autoApprovedTools,
@@ -780,6 +827,7 @@ export class CastorDaemon {
         snapshot: mergedSnapshot,
         seq: this.eventSeq,
       });
+      this.persistIfTerminalSnapshot(mergedSnapshot);
 
       this.chatHistory.upsert({
         chatId: canonicalChatId,
@@ -816,6 +864,7 @@ export class CastorDaemon {
       const canonicalChatId = this.resolveChatAlias(payload.chatId);
       const now = msg.timestamp ?? Date.now();
       this.invalidatedCaches.add(canonicalChatId);
+      this.turnSnapshotStore.delete(canonicalChatId);
 
       const stored = this.turns.get(canonicalChatId);
       if (stored) {
@@ -850,6 +899,7 @@ export class CastorDaemon {
 
       if (oldChatId && oldChatId !== chatId && isPendingChatId(oldChatId)) {
         this.chatIdAliases.set(oldChatId, chatId);
+        this.inlineFileCache.migrateChatId(oldChatId, chatId);
 
         const oldLogs = this.autoApprovedLogs.get(oldChatId) ?? [];
         const existingLogs = this.autoApprovedLogs.get(chatId) ?? [];
@@ -871,19 +921,21 @@ export class CastorDaemon {
         const oldTurn = this.turns.get(oldChatId);
         if (oldTurn) {
           this.turns.delete(oldChatId);
+          const migratedSnapshot: TurnSnapshot = {
+            ...oldTurn.snapshot,
+            chatId,
+            tabId,
+            url,
+            ...(title ? { title } : {}),
+            autoApprovedTools:
+              this.autoApprovedLogs.get(chatId) ??
+              oldTurn.snapshot.autoApprovedTools,
+          };
           this.turns.set(chatId, {
             seq: oldTurn.seq,
-            snapshot: {
-              ...oldTurn.snapshot,
-              chatId,
-              tabId,
-              url,
-              ...(title ? { title } : {}),
-              autoApprovedTools:
-                this.autoApprovedLogs.get(chatId) ??
-                oldTurn.snapshot.autoApprovedTools,
-            },
+            snapshot: migratedSnapshot,
           });
+          this.persistIfTerminalSnapshot(migratedSnapshot);
         }
 
         const oldWaiters = this.turnWaiters.get(oldChatId);
@@ -944,6 +996,7 @@ export class CastorDaemon {
             url: payload.url || existing.snapshot.url,
             title: resolvedTitle,
           };
+          this.persistIfTerminalSnapshot(existing.snapshot);
         }
       } else if (payload.state !== undefined) {
         if (
@@ -969,22 +1022,25 @@ export class CastorDaemon {
             seq: this.eventSeq,
             snapshot: nextSnapshot,
           });
+          this.persistIfTerminalSnapshot(nextSnapshot);
         } else if (!existing && payload.state !== TurnState.IDLE) {
           this.eventSeq += 1;
+          const observedSnapshot: TurnSnapshot = {
+            chatId: canonicalChatId,
+            ...(payload.tabId !== undefined ? { tabId: payload.tabId } : {}),
+            url: payload.url,
+            ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+            state: payload.state,
+            previewText: "",
+            autoApprovedTools:
+              this.autoApprovedLogs.get(canonicalChatId) ?? [],
+            updatedAt: now,
+          };
           this.turns.set(canonicalChatId, {
             seq: this.eventSeq,
-            snapshot: {
-              chatId: canonicalChatId,
-              ...(payload.tabId !== undefined ? { tabId: payload.tabId } : {}),
-              url: payload.url,
-              ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
-              state: payload.state,
-              previewText: "",
-              autoApprovedTools:
-                this.autoApprovedLogs.get(canonicalChatId) ?? [],
-              updatedAt: now,
-            },
+            snapshot: observedSnapshot,
           });
+          this.persistIfTerminalSnapshot(observedSnapshot);
         }
       } else if (existing && resolvedTitle !== undefined) {
         existing.snapshot = {
@@ -993,6 +1049,7 @@ export class CastorDaemon {
           url: payload.url || existing.snapshot.url,
           title: resolvedTitle,
         };
+        this.persistIfTerminalSnapshot(existing.snapshot);
       }
 
       this.broadcastToClients({
@@ -1118,9 +1175,83 @@ export class CastorDaemon {
     });
   }
 
+  private prepareChatInputs(
+    parsed: CastorChatParams,
+    dedupChatId: string | undefined,
+  ): {
+    effectivePrompt: string;
+    encodedAttachments?: EncodedAttachment[];
+    attachedFiles?: string[];
+    inlineFileSummaries?: InlineFileSummary[];
+    preparedInline?: PreparedInlineFiles;
+  } {
+    let encodedAttachments: EncodedAttachment[] | undefined;
+    let attachedFiles: string[] | undefined;
+    if (parsed.attachments && parsed.attachments.length > 0) {
+      try {
+        const loaded = loadAndValidateAttachments(parsed.attachments, {
+          allowedRoots: this.config.attachmentAllowedRoots,
+        });
+        encodedAttachments = loaded.encoded;
+        attachedFiles = loaded.displayNames;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new DaemonRpcError("INVALID_ATTACHMENT", message);
+      }
+    }
+
+    let preparedInline: PreparedInlineFiles | undefined;
+    if (parsed.inlineFiles && parsed.inlineFiles.length > 0) {
+      try {
+        preparedInline = this.inlineFileCache.prepare(
+          dedupChatId,
+          parsed.inlineFiles,
+          { allowedRoots: this.config.attachmentAllowedRoots },
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new DaemonRpcError("INVALID_INLINE_FILE", message);
+      }
+    }
+
+    const effectivePrompt =
+      preparedInline && preparedInline.contextBlock.length > 0
+        ? `${preparedInline.contextBlock}\n\n${parsed.prompt}`
+        : parsed.prompt;
+    const inlineFileSummaries =
+      preparedInline && preparedInline.summaries.length > 0
+        ? preparedInline.summaries
+        : undefined;
+
+    return {
+      effectivePrompt,
+      ...(encodedAttachments ? { encodedAttachments } : {}),
+      ...(attachedFiles ? { attachedFiles } : {}),
+      ...(inlineFileSummaries ? { inlineFileSummaries } : {}),
+      ...(preparedInline ? { preparedInline } : {}),
+    };
+  }
+
+  private resolveAdaptiveChatTimeoutMs(
+    baseTimeoutMs: number,
+    parsed: CastorChatParams,
+    sendResActiveModel: string | undefined,
+    existingActiveModel: string | undefined,
+  ): number {
+    const effectiveModel =
+      sendResActiveModel ?? parsed.model ?? existingActiveModel;
+    if (!parsed.timeoutExplicit && isThinkingOrDeepModel(effectiveModel)) {
+      return Math.max(
+        baseTimeoutMs,
+        THINKING_MODEL_DEFAULT_TIMEOUT_SEC * 1000,
+      );
+    }
+    return baseTimeoutMs;
+  }
+
   async handleCastorChat(params: CastorChatParams): Promise<CastorChatResult> {
     const parsed = CastorChatParamsSchema.parse(params);
-    const timeoutMs =
+    const baseTimeoutMs =
       parsed.timeoutMs ?? this.config.defaultWaitTimeoutSec * 1000;
     const waitForCompletion = parsed.waitForCompletion ?? true;
     const accountIndex =
@@ -1130,6 +1261,14 @@ export class CastorDaemon {
       parsed.chatId && !parsed.newChat
         ? this.resolveChatAlias(parsed.chatId)
         : undefined;
+
+    const {
+      effectivePrompt,
+      encodedAttachments,
+      attachedFiles,
+      inlineFileSummaries,
+      preparedInline,
+    } = this.prepareChatInputs(parsed, requestedChatId);
 
     if (!waitForCompletion && requestedChatId) {
       if (!this.isExtensionConnected()) {
@@ -1156,6 +1295,7 @@ export class CastorDaemon {
         lastPromptPreview: parsed.prompt.slice(0, 80),
       });
       const resolvedTitle = historyEntry?.title ?? existing?.title;
+      const initialActiveModel = parsed.model ?? existing?.activeModel;
 
       this.invalidatedCaches.delete(requestedChatId);
       this.dispatchErrorChats.delete(requestedChatId);
@@ -1165,6 +1305,9 @@ export class CastorDaemon {
         ...(existing?.tabId !== undefined ? { tabId: existing.tabId } : {}),
         url: resolvedUrl,
         ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+        ...(initialActiveModel !== undefined
+          ? { activeModel: initialActiveModel }
+          : {}),
         state: TurnState.DISPATCHING,
         previewText: "",
         autoApprovedTools: mergedLogs,
@@ -1193,13 +1336,17 @@ export class CastorDaemon {
           const sendRes = await this.sendExtensionRpc<ExtSendPromptResult>(
             "ext.sendPrompt",
             {
-              prompt: parsed.prompt,
+              prompt: effectivePrompt,
               chatId: requestedChatId,
               ...(accountIndex !== undefined ? { accountIndex } : {}),
               ...(ephemeral !== undefined ? { ephemeral } : {}),
+              ...(encodedAttachments && encodedAttachments.length > 0
+                ? { attachments: encodedAttachments }
+                : {}),
+              ...(parsed.model !== undefined ? { model: parsed.model } : {}),
               asyncDispatch: true,
             },
-            Math.min(timeoutMs, 35000),
+            Math.min(baseTimeoutMs, 35000),
           );
           if (!sendRes.accepted) {
             throw new DaemonRpcError(
@@ -1208,14 +1355,25 @@ export class CastorDaemon {
             );
           }
           const canonical = this.resolveChatAlias(sendRes.chatId);
+          preparedInline?.commit(canonical);
           const currentTurn = this.turns.get(canonical);
-          if (currentTurn && (sendRes.tabId !== undefined || sendRes.url)) {
+          const nextActiveModel =
+            sendRes.activeModel ?? currentTurn?.snapshot.activeModel;
+          if (
+            currentTurn &&
+            (sendRes.tabId !== undefined ||
+              sendRes.url ||
+              nextActiveModel !== undefined)
+          ) {
             this.turns.set(canonical, {
               seq: currentTurn.seq,
               snapshot: {
                 ...currentTurn.snapshot,
                 ...(sendRes.tabId !== undefined ? { tabId: sendRes.tabId } : {}),
                 ...(sendRes.url ? { url: sendRes.url } : {}),
+                ...(nextActiveModel !== undefined
+                  ? { activeModel: nextActiveModel }
+                  : {}),
               },
             });
           }
@@ -1247,6 +1405,7 @@ export class CastorDaemon {
             seq: this.eventSeq,
             snapshot: errorSnapshot,
           });
+          this.persistIfTerminalSnapshot(errorSnapshot);
           this.broadcastToClients({
             type: "event",
             event: "turn_state_changed",
@@ -1276,6 +1435,11 @@ export class CastorDaemon {
           : {}),
         url: resolvedUrl,
         ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+        ...(initialActiveModel !== undefined
+          ? { activeModel: initialActiveModel }
+          : {}),
+        ...(attachedFiles ? { attachedFiles } : {}),
+        ...(inlineFileSummaries ? { inlineFileSummaries } : {}),
         state: TurnState.DISPATCHING,
         previewText: "",
         autoApprovedTools: mergedLogs,
@@ -1291,13 +1455,17 @@ export class CastorDaemon {
       const sendRes = await this.sendExtensionRpc<ExtSendPromptResult>(
         "ext.sendPrompt",
         {
-          prompt: parsed.prompt,
+          prompt: effectivePrompt,
           ...(parsed.chatId !== undefined ? { chatId: parsed.chatId } : {}),
           ...(parsed.newChat !== undefined ? { newChat: parsed.newChat } : {}),
           ...(accountIndex !== undefined ? { accountIndex } : {}),
           ...(ephemeral !== undefined ? { ephemeral } : {}),
+          ...(encodedAttachments && encodedAttachments.length > 0
+            ? { attachments: encodedAttachments }
+            : {}),
+          ...(parsed.model !== undefined ? { model: parsed.model } : {}),
         },
-        Math.min(timeoutMs, 35000),
+        Math.min(baseTimeoutMs, 35000),
       );
 
       if (!sendRes.accepted) {
@@ -1311,12 +1479,22 @@ export class CastorDaemon {
       let currentTabId: number | undefined = sendRes.tabId;
       let currentUrl = sendRes.url;
 
+      preparedInline?.commit(currentChatId);
+
       if (lease.key() !== currentChatId) {
         lease.rekey(currentChatId);
       }
 
       this.invalidatedCaches.delete(currentChatId);
       this.dispatchErrorChats.delete(currentChatId);
+
+      const existingTurnBeforeWait = this.turns.get(currentChatId)?.snapshot;
+      const effectiveTimeoutMs = this.resolveAdaptiveChatTimeoutMs(
+        baseTimeoutMs,
+        parsed,
+        sendRes.activeModel,
+        existingTurnBeforeWait?.activeModel,
+      );
 
       if (!waitForCompletion) {
         const cachedTurn = this.turns.get(currentChatId);
@@ -1345,6 +1523,8 @@ export class CastorDaemon {
           lastPromptPreview: parsed.prompt.slice(0, 80),
         });
         const resolvedTitle = historyEntry?.title ?? cached?.title;
+        const resolvedActiveModel =
+          sendRes.activeModel ?? cached?.activeModel ?? parsed.model;
 
         const nextSnapshot: TurnSnapshot = {
           chatId: currentChatId,
@@ -1355,6 +1535,9 @@ export class CastorDaemon {
               : {}),
           url: resolvedUrl,
           ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+          ...(resolvedActiveModel !== undefined
+            ? { activeModel: resolvedActiveModel }
+            : {}),
           state: nextState,
           previewText: isFreshNonIdle ? cachedTurn.snapshot.previewText : "",
           ...(isFreshNonIdle && cachedTurn.snapshot.pendingApproval
@@ -1393,6 +1576,14 @@ export class CastorDaemon {
             : {}),
           url: resolvedUrl,
           ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+          ...(resolvedActiveModel !== undefined
+            ? { activeModel: resolvedActiveModel }
+            : {}),
+          ...(sendRes.modelSwitched !== undefined
+            ? { modelSwitched: sendRes.modelSwitched }
+            : {}),
+          ...(attachedFiles ? { attachedFiles } : {}),
+          ...(inlineFileSummaries ? { inlineFileSummaries } : {}),
           state: nextState,
           previewText: nextSnapshot.previewText,
           ...(nextSnapshot.pendingApproval
@@ -1407,7 +1598,7 @@ export class CastorDaemon {
       const waitOutcome = await this.waitForTerminalTurn(
         currentChatId,
         seqBeforeSend,
-        timeoutMs,
+        effectiveTimeoutMs,
         (assigned) => {
           currentChatId = assigned.chatId;
           currentTabId = assigned.tabId;
@@ -1521,12 +1712,20 @@ export class CastorDaemon {
         lastPromptPreview: parsed.prompt.slice(0, 80),
       });
       const resolvedTitle = historyEntry?.title ?? finalSnapshot.title;
+      const resolvedActiveModel =
+        finalSnapshot.activeModel ??
+        sendRes.activeModel ??
+        existingTurnBeforeWait?.activeModel ??
+        parsed.model;
 
       const updatedCachedSnapshot: TurnSnapshot = {
         ...finalSnapshot,
         chatId: currentChatId,
         url: resolvedUrl,
         ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+        ...(resolvedActiveModel !== undefined
+          ? { activeModel: resolvedActiveModel }
+          : {}),
         ...(markdown !== undefined ? { markdown } : {}),
         autoApprovedTools,
       };
@@ -1543,12 +1742,21 @@ export class CastorDaemon {
         seq: this.eventSeq,
         snapshot: updatedCachedSnapshot,
       });
+      this.persistIfTerminalSnapshot(updatedCachedSnapshot);
 
       return {
         chatId: currentChatId,
         ...(resolvedTabId !== undefined ? { tabId: resolvedTabId } : {}),
         url: resolvedUrl,
         ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+        ...(resolvedActiveModel !== undefined
+          ? { activeModel: resolvedActiveModel }
+          : {}),
+        ...(sendRes.modelSwitched !== undefined
+          ? { modelSwitched: sendRes.modelSwitched }
+          : {}),
+        ...(attachedFiles ? { attachedFiles } : {}),
+        ...(inlineFileSummaries ? { inlineFileSummaries } : {}),
         state: finalSnapshot.state,
         previewText: finalSnapshot.previewText,
         ...(markdown !== undefined ? { markdown } : {}),
@@ -1699,9 +1907,14 @@ export class CastorDaemon {
 
     const canonical = this.resolveChatAlias(inspected.chatId);
     const logs = this.autoApprovedLogs.get(canonical) ?? [];
+    const mergedActiveModel =
+      inspected.activeModel ?? latestCached?.activeModel;
     const merged: TurnSnapshot = {
       ...inspected,
       chatId: canonical,
+      ...(mergedActiveModel !== undefined
+        ? { activeModel: mergedActiveModel }
+        : {}),
       autoApprovedTools: mergeAutoApprovedTools(
         logs,
         inspected.autoApprovedTools,
@@ -1742,6 +1955,7 @@ export class CastorDaemon {
     if (historyEntry?.title !== undefined) {
       merged.title = historyEntry.title;
     }
+    this.persistIfTerminalSnapshot(merged);
     return { ...merged, fromCache: false };
   }
 

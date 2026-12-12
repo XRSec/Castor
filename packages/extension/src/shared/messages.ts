@@ -4,6 +4,7 @@ import type {
   DaemonEvaluateApprovalResult,
   DaemonReportAutoApprovalResult,
   DebugDumpDomResult,
+  EncodedAttachment,
   SessionObservedReason,
   TurnSnapshot,
   TurnState,
@@ -94,7 +95,12 @@ export interface ChatQueueSnapshot {
 
 export type BgToContentMessage =
   | { type: "castor:ping" }
-  | { type: "castor:sendPrompt"; prompt: string }
+  | {
+      type: "castor:sendPrompt";
+      prompt: string;
+      attachments?: EncodedAttachment[];
+      model?: string;
+    }
   | {
       type: "castor:dispatchQueuedPrompt";
       prompt: string;
@@ -188,6 +194,9 @@ export interface SendPromptContentResponse {
   ok: boolean;
   error?: string;
   busy?: boolean;
+  activeModel?: string;
+  modelSwitched?: boolean;
+  attachedCount?: number;
 }
 
 export interface QueueActionResponse {
@@ -200,7 +209,7 @@ export interface QueueActionResponse {
 export interface ExtractMarkdownContentResponse {
   chatId: string;
   markdown: string;
-  method: "clipboard" | "text";
+  method: "clipboard" | "dom_markdown" | "text";
 }
 
 export interface ScrapeChatsContentResponse {

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { WebSocket, type RawData } from "ws";
 import {
+  THINKING_MODEL_DEFAULT_TIMEOUT_SEC,
   WireMessageSchema,
   type CastorChatParams,
   type CastorChatResult,
@@ -81,6 +82,36 @@ export class LocalDaemonBridge implements CastorBridge {
   }
 }
 
+export interface ReconnectBackoffOptions {
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  jitterRatio?: number;
+  random?: () => number;
+}
+
+export function computeReconnectDelayMs(
+  attempt: number,
+  options?: ReconnectBackoffOptions,
+): number {
+  const baseDelayMs = Math.max(0, options?.baseDelayMs ?? 500);
+  const maxDelayMs = Math.max(0, options?.maxDelayMs ?? 30_000);
+  const jitterRatio = Math.min(1, Math.max(0, options?.jitterRatio ?? 0.2));
+  const safeAttempt = Math.max(
+    0,
+    Math.floor(Number.isFinite(attempt) ? attempt : 0),
+  );
+  const expDelay = Math.min(
+    maxDelayMs,
+    baseDelayMs * 2 ** Math.min(safeAttempt, 30),
+  );
+  const rawRand = (options?.random ?? Math.random)();
+  const rand = Number.isFinite(rawRand)
+    ? Math.min(1, Math.max(0, rawRand))
+    : 0.5;
+  const jittered = expDelay * (1 + (rand * 2 - 1) * jitterRatio);
+  return Math.max(0, Math.min(maxDelayMs, Math.round(jittered)));
+}
+
 export interface WsProxyBridgeOptions {
   host: string;
   port: number;
@@ -89,8 +120,16 @@ export interface WsProxyBridgeOptions {
   version?: string;
   connectTimeoutMs?: number;
   reconnectDelayMs?: number;
+  reconnectBaseDelayMs?: number;
+  reconnectMaxDelayMs?: number;
+  reconnectJitterRatio?: number;
   autoReconnect?: boolean;
   onEvent?: (event: EventMessage) => void;
+  onDisconnect?: () => void;
+  onReconnectAttemptFailed?: (ctx: {
+    attempt: number;
+    error: Error;
+  }) => Promise<boolean> | boolean;
 }
 
 interface PendingProxyRpc {
@@ -119,13 +158,22 @@ export class WsProxyBridge implements CastorBridge {
   private readonly clientId: string;
   private readonly version: string;
   private readonly connectTimeoutMs: number;
-  private readonly reconnectDelayMs: number;
+  private readonly reconnectBaseDelayMs: number;
+  private readonly reconnectMaxDelayMs: number;
+  private readonly reconnectJitterRatio: number;
   private readonly autoReconnect: boolean;
   private readonly onEvent?: (event: EventMessage) => void;
+  private readonly onDisconnect?: () => void;
+  private readonly onReconnectAttemptFailed?: (ctx: {
+    attempt: number;
+    error: Error;
+  }) => Promise<boolean> | boolean;
 
   private ws: WebSocket | null = null;
+  private connectingWs: WebSocket | null = null;
   private connectPromise: Promise<void> | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempt = 0;
   private closed = false;
   private readonly pending = new Map<string, PendingProxyRpc>();
 
@@ -135,9 +183,18 @@ export class WsProxyBridge implements CastorBridge {
     this.clientId = options.clientId ?? `${this.role}-${randomUUID().slice(0, 8)}`;
     this.version = options.version ?? "0.1.0";
     this.connectTimeoutMs = options.connectTimeoutMs ?? 5000;
-    this.reconnectDelayMs = options.reconnectDelayMs ?? 1000;
+    this.reconnectBaseDelayMs =
+      options.reconnectBaseDelayMs ?? options.reconnectDelayMs ?? 500;
+    this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? 30_000;
+    this.reconnectJitterRatio = options.reconnectJitterRatio ?? 0.2;
     this.autoReconnect = options.autoReconnect ?? true;
     this.onEvent = options.onEvent;
+    this.onDisconnect = options.onDisconnect;
+    this.onReconnectAttemptFailed = options.onReconnectAttemptFailed;
+  }
+
+  isConnected(): boolean {
+    return !this.closed && this.ws !== null && this.ws.readyState === WebSocket.OPEN;
   }
 
   async connect(): Promise<void> {
@@ -160,6 +217,7 @@ export class WsProxyBridge implements CastorBridge {
   private openAndHandshake(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(this.url);
+      this.connectingWs = ws;
       let settled = false;
 
       const timer = setTimeout(() => {
@@ -167,6 +225,9 @@ export class WsProxyBridge implements CastorBridge {
           return;
         }
         settled = true;
+        if (this.connectingWs === ws) {
+          this.connectingWs = null;
+        }
         try {
           ws.terminate();
         } catch {
@@ -186,6 +247,9 @@ export class WsProxyBridge implements CastorBridge {
         }
         settled = true;
         clearTimeout(timer);
+        if (this.connectingWs === ws) {
+          this.connectingWs = null;
+        }
         reject(err);
       };
 
@@ -216,6 +280,14 @@ export class WsProxyBridge implements CastorBridge {
         if (!settled && msg.type === "hello_ack") {
           settled = true;
           clearTimeout(timer);
+          if (this.connectingWs === ws) {
+            this.connectingWs = null;
+          }
+          if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+          }
+          this.reconnectAttempt = 0;
           this.ws = ws;
           resolve();
           return;
@@ -261,6 +333,10 @@ export class WsProxyBridge implements CastorBridge {
       });
 
       ws.once("close", () => {
+        const wasConnected = this.ws === ws;
+        if (this.connectingWs === ws) {
+          this.connectingWs = null;
+        }
         if (!settled) {
           fail(
             new DaemonRpcError(
@@ -270,7 +346,7 @@ export class WsProxyBridge implements CastorBridge {
           );
         }
 
-        if (this.ws === ws) {
+        if (wasConnected) {
           this.ws = null;
         }
 
@@ -285,8 +361,11 @@ export class WsProxyBridge implements CastorBridge {
           this.pending.delete(id);
         }
 
-        if (!this.closed && this.autoReconnect) {
-          this.scheduleReconnect();
+        if (wasConnected && !this.closed) {
+          this.onDisconnect?.();
+          if (!this.closed && this.autoReconnect) {
+            this.scheduleReconnect();
+          }
         }
       });
     });
@@ -296,20 +375,45 @@ export class WsProxyBridge implements CastorBridge {
     if (this.closed || this.reconnectTimer) {
       return;
     }
+    const delayMs = computeReconnectDelayMs(this.reconnectAttempt, {
+      baseDelayMs: this.reconnectBaseDelayMs,
+      maxDelayMs: this.reconnectMaxDelayMs,
+      jitterRatio: this.reconnectJitterRatio,
+    });
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.closed) {
         return;
       }
-      void this.connect().catch((err) => {
+      void this.connect().catch(async (err) => {
+        if (this.closed) {
+          return;
+        }
+        this.reconnectAttempt += 1;
+        const error = err instanceof Error ? err : new Error(String(err));
         console.error(
-          `[castor:proxy] Reconnect failed: ${err instanceof Error ? err.message : String(err)}`,
+          `[castor:proxy] Reconnect attempt ${this.reconnectAttempt} failed: ${error.message}`,
         );
-        if (!this.closed && this.autoReconnect) {
+        let stopReconnect = false;
+        if (this.onReconnectAttemptFailed) {
+          try {
+            stopReconnect = Boolean(
+              await this.onReconnectAttemptFailed({
+                attempt: this.reconnectAttempt,
+                error,
+              }),
+            );
+          } catch (hookErr) {
+            console.error(
+              `[castor:proxy] onReconnectAttemptFailed error: ${hookErr instanceof Error ? hookErr.message : String(hookErr)}`,
+            );
+          }
+        }
+        if (!stopReconnect && !this.closed && this.autoReconnect) {
           this.scheduleReconnect();
         }
       });
-    }, this.reconnectDelayMs);
+    }, delayMs);
     this.reconnectTimer.unref();
   }
 
@@ -358,7 +462,11 @@ export class WsProxyBridge implements CastorBridge {
   }
 
   chat(params: CastorChatParams): Promise<CastorChatResult> {
-    const rpcTimeoutMs = (params.timeoutMs ?? 90000) + 15000;
+    const thinkingFloorMs = THINKING_MODEL_DEFAULT_TIMEOUT_SEC * 1000;
+    const baseTimeoutMs = !params.timeoutExplicit
+      ? Math.max(params.timeoutMs ?? 90000, thinkingFloorMs)
+      : (params.timeoutMs ?? 90000);
+    const rpcTimeoutMs = baseTimeoutMs + 15000;
     return this.request<CastorChatResult>("castor.chat", params, rpcTimeoutMs);
   }
 
@@ -417,6 +525,16 @@ export class WsProxyBridge implements CastorBridge {
       this.pending.delete(id);
     }
 
+    const connecting = this.connectingWs;
+    this.connectingWs = null;
+    if (connecting) {
+      try {
+        connecting.terminate();
+      } catch {
+        // ignore terminate failure
+      }
+    }
+
     const ws = this.ws;
     this.ws = null;
     if (ws) {
@@ -435,3 +553,9 @@ export class WsProxyBridge implements CastorBridge {
     }
   }
 }
+
+export {
+  ResilientCastorBridge,
+  type ResilientBridgeRole,
+  type ResilientCastorBridgeOptions,
+} from "./resilientBridge.js";

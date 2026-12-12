@@ -48,6 +48,7 @@ export const TurnSnapshotSchema = z.object({
   tabId: z.number().int().optional(),
   url: z.string(),
   title: z.string().optional(),
+  activeModel: z.string().optional(),
   state: TurnStateSchema,
   previewText: z.string(),
   markdown: z.string().optional(),

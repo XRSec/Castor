@@ -20,7 +20,12 @@ export type ProbeName =
   | "searchInput"
   | "searchResults"
   | "chatScrollContainer"
-  | "backToBottomButton";
+  | "backToBottomButton"
+  | "fileInput"
+  | "attachmentDropZone"
+  | "attachmentChip"
+  | "modelSwitcherButton"
+  | "modelSwitcherMenuOption";
 
 export const PROBE_SELECTORS: Record<ProbeName, readonly string[]> = {
   inputEditor: [
@@ -203,6 +208,48 @@ export const PROBE_SELECTORS: Record<ProbeName, readonly string[]> = {
     'button[aria-label*="Back to bottom" i]',
     'button[aria-label*="回到底部" i]',
     'button[aria-label*="滚到底部" i]',
+  ],
+  fileInput: [
+    'uploader input[type="file"]',
+    'input-area-v2 input[type="file"]',
+    'input[type="file"]',
+  ],
+  attachmentDropZone: [
+    "input-area-v2",
+    ".input-area-container",
+    "input-container",
+    ".text-input-field",
+    "rich-textarea",
+  ],
+  attachmentChip: [
+    "uploader-file-preview",
+    "file-preview-chip",
+    '[data-test-id="file-preview"]',
+    '[data-test-id="attachment-chip"]',
+    ".file-preview-container",
+    "input-area-v2 mat-chip-row",
+    'input-area-v2 img[src^="blob:"]',
+  ],
+  modelSwitcherButton: [
+    "bard-mode-switcher button",
+    'bard-mode-switcher [role="button"]',
+    '[data-test-id="bard-mode-menu-button"]',
+    "bard-mode-switcher",
+    'button[aria-label*="Switch model" i]',
+    'button[aria-label*="model" i]',
+    'button[aria-label*="mode" i]',
+    'button[aria-label*="切换模式" i]',
+    'button[aria-label*="模型" i]',
+  ],
+  modelSwitcherMenuOption: [
+    '.mat-mdc-menu-panel [role="menuitemradio"]',
+    '.mat-mdc-menu-panel [role="menuitem"]',
+    ".mat-mdc-menu-panel button",
+    'bard-mode-switcher-menu [role="menuitem"]',
+    '[role="listbox"] [role="option"]',
+    '[role="menu"] [role="menuitemradio"]',
+    '[role="menu"] [role="menuitem"]',
+    '[role="menu"] button',
   ],
 };
 
