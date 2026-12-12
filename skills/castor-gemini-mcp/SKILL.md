@@ -91,7 +91,7 @@ Build the workspace once (`pnpm install && pnpm build`), then register `castor-g
   }
 }
 ```
-Optional flags/env: `--account <n>` (`CASTOR_ACCOUNT_INDEX`), `--policy <path>` (`CASTOR_POLICY_PATH`), `--history <path>` (`CASTOR_HISTORY_PATH`), `--queue-path <path>` (`CASTOR_QUEUE_PATH`), `--snapshot-path <path>` (`CASTOR_SNAPSHOT_PATH`, `.castor-snapshots.json` terminal snapshot persistence up to 50 entries/200KB), `--attachment-root <dir>` (`CASTOR_ATTACHMENT_ROOTS`), `--openai-api-key <key>` (`CASTOR_OPENAI_API_KEY`), `--host` / `--port` (`CASTOR_WS_HOST`, `CASTOR_WS_PORT`, default `127.0.0.1:18960`). If port `18960` is already owned by another Castor daemon, additional `castor-mcp` processes attach as WS proxy clients with exponential backoff + jitter reconnect and `ResilientCastorBridge` Leader re-election on Leader exit.
+Optional flags/env: `--account <n>` (`CASTOR_ACCOUNT_INDEX`), `--policy <path>` (`CASTOR_POLICY_PATH`), `--history <path>` (`CASTOR_HISTORY_PATH`), `--queue-path <path>` (`CASTOR_QUEUE_PATH`), `--snapshot-path <path>` (`CASTOR_SNAPSHOT_PATH`, `.castor-snapshots.json` terminal snapshot persistence up to 50 entries/200KB), `--attachment-root <dir>` (`CASTOR_ATTACHMENT_ROOTS`), `--host` / `--port` (`CASTOR_WS_HOST`, `CASTOR_WS_PORT`, default `127.0.0.1:18960`). If port `18960` is already owned by another Castor daemon, additional `castor-mcp` processes attach as WS proxy clients with exponential backoff + jitter reconnect and `ResilientCastorBridge` Leader re-election on Leader exit.
 
 **Streamable HTTP / SSE transport (shared persistent daemon on port `18961`):**
 Start the persistent HTTP MCP daemon from the Castor repo root (recommended for daily use):
@@ -107,7 +107,6 @@ node /path/to/Castor/packages/server/dist/index.js --http --http-port 18961
 Endpoints exposed:
 - Streamable HTTP: `http://127.0.0.1:18961/mcp` (supports automatic 404 session re-handshake recovery if the daemon restarts or `mcp-session-id` expires)
 - Legacy SSE: `http://127.0.0.1:18961/sse` (POST `/messages`)
-- Local OpenAI Chat Compat: `GET http://127.0.0.1:18961/v1/models` & `POST http://127.0.0.1:18961/v1/chat/completions` (supports `stream: true/false`, `castor-gemini`/`gemini-fast`/`gemini-thinking`/`gemini-pro` aliases, `X-Castor-Chat-Id` continuation, `X-Castor-Ephemeral: true`, and optional `CASTOR_OPENAI_API_KEY` Bearer auth)
 - Health check: `GET http://127.0.0.1:18961/health`
 
 ### Tab Orchestration, Message Queue & Cross-Device Sync Notes

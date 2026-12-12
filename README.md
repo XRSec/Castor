@@ -14,14 +14,13 @@ Castor 通过 **Chrome MV3 扩展** 与 **本地 Node Daemon**，将已登录的
 |   Claude Code / Cursor / Claude Desktop / Codex CLI / HTTP Client |
 +-----------------+-------------------------------+-----------------+
                   | stdio                         | HTTP/SSE (:18961)
-                  v                               | /mcp, /sse, /v1/*, /health
+                  v                               | /mcp, /sse, /health
          (Proxy 客户端或 Leader)                   |
                   | ws://127.0.0.1:18960          |
                   v                               v
 +-------------------------------------------------------------------+
 | @castor/server (Leader Daemon, ws://127.0.0.1:18960)              |
 |  - 暴露 MCP Tools: castor_chat / castor_inspect / castor_find_chats |
-|  - 本地 OpenAI Chat 兼容层 (:18961): /v1/models, /v1/chat/completions|
 |  - 策略引擎: policy.json (mtime 热重载) -> allow / ask / deny      |
 |  - 持久化: .castor-chats.json / .castor-queues.json / .castor-snapshots.json|
 +---------------------------------+---------------------------------+
@@ -149,16 +148,6 @@ pnpm castor:cli chat "Hello Gemini" --timeout 90
 ```
 
 > 仅支持旧版 SSE 的客户端请将 URL 设为 `http://127.0.0.1:18961/sse`；健康检查端点为 `http://127.0.0.1:18961/health`。
-
-**本地 OpenAI Chat 兼容端点（挂载于同一 `:18961` 服务，零 Cookie 逆向 / 零第三方依赖）**：
-
-```bash
-curl -s http://127.0.0.1:18961/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model":"gemini-thinking","messages":[{"role":"user","content":"Summarize this architecture"}],"stream":false}'
-```
-
-- 支持 `GET /v1/models`（返回 `castor-gemini`、`gemini-fast`、`gemini-thinking`、`gemini-pro`）与 `POST /v1/chat/completions`（支持 `stream: true/false` SSE 流式与标准 JSON）；可选 `CASTOR_OPENAI_API_KEY`（或 `--openai-api-key`）开启 Bearer 鉴权；通过响应/请求头 `X-Castor-Chat-Id` 续接多轮会话（详见 [docs/MCP_GUIDE.md](docs/MCP_GUIDE.md)）。
 
 **stdio 模式（按需拉起）**：
 

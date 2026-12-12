@@ -16,7 +16,6 @@ export interface CastorServerConfig {
   defaultWaitTimeoutSec: number;
   serverVersion: string;
   attachmentAllowedRoots?: string[];
-  openaiApiKey?: string;
 }
 
 const DEFAULT_HTTP_PORT = 18961;
@@ -61,7 +60,6 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
   let cliAccount: number | undefined;
   let cliHttp = false;
   let cliHttpPort: number | undefined;
-  let cliOpenaiApiKey: string | undefined;
   const cliAttachmentRoots: string[] = [];
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -90,8 +88,6 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
       if (rawRoot.length > 0) {
         cliAttachmentRoots.push(path.resolve(rawRoot));
       }
-    } else if (arg === "--openai-api-key" && argv[i + 1] !== undefined) {
-      cliOpenaiApiKey = argv[++i];
     }
   }
 
@@ -171,15 +167,6 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
         ? envAttachmentRoots
         : undefined);
 
-  const rawOpenaiApiKey =
-    options.overrides?.openaiApiKey ??
-    cliOpenaiApiKey ??
-    process.env.CASTOR_OPENAI_API_KEY;
-  const openaiApiKey =
-    rawOpenaiApiKey !== undefined && rawOpenaiApiKey.trim().length > 0
-      ? rawOpenaiApiKey.trim()
-      : undefined;
-
   return {
     wsHost,
     wsPort,
@@ -198,6 +185,5 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
     ...(attachmentAllowedRoots !== undefined
       ? { attachmentAllowedRoots }
       : {}),
-    ...(openaiApiKey !== undefined ? { openaiApiKey } : {}),
   };
 }

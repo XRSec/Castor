@@ -12,7 +12,7 @@ Castor 由三部分协作构成：
 
 1. **Chrome MV3 扩展（`packages/extension`）**：运行在 `https://gemini.google.com/` 页面，负责后台无焦点 Prompt 注入、DOM/网络流状态机、输入框停靠消息队列 UI、工具审批卡拦截、Markdown 剪贴板提取、双源侧边栏跨设备感知、智能 `"继续"` 与休息提醒弹窗自动关闭。
 2. **本地 Daemon（`packages/server`）**：监听本地 WebSocket（默认 `ws://127.0.0.1:18960`），维护扩展连接、会话历史缓存（`.castor-chats.json`）、持久化消息队列（`.castor-queues.json`）、终态快照持久化（`.castor-snapshots.json`）与 `policy.json` 审批策略引擎。
-3. **MCP Server 与 OpenAI 兼容传输层（`castor-gemini-mcp`）**：对外提供 **stdio（默认）** 与 **HTTP / SSE / 本地 OpenAI Chat 兼容端点（`--http`）** 两种接入方式。
+3. **MCP Server 传输层（`castor-gemini-mcp`）**：对外提供 **stdio（默认）** 与 **HTTP / SSE（`--http`）** 两种接入方式。
 
 ### Leader / Proxy 多客户端复用与自愈重连
 
@@ -184,12 +184,6 @@ node C:\path\to\Castor\packages\server\dist\index.js
 - **Streamable HTTP（推荐）**：`http://127.0.0.1:18961/mcp`（支持 `POST` / `GET` / `DELETE` 与 `mcp-session-id` 会话管理）
   - **404 会话自动恢复（Session Re-handshake）**：若 Daemon 重启或会话过期导致请求携带了已失效的 `mcp-session-id`，`/mcp` 会返回 HTTP `404`，客户端收到 `404` 后可自动清理旧 session ID 并重新发起 `initialize` 握手恢复会话，无需人工重启客户端。
 - **旧版 SSE**：`GET http://127.0.0.1:18961/sse` + `POST http://127.0.0.1:18961/messages?sessionId=<id>`
-- **本地 OpenAI Chat 兼容端点（零 Cookie 逆向 / 零第三方依赖）**：
-  - `GET http://127.0.0.1:18961/v1/models`：返回 OpenAI 列表（`castor-gemini`、`gemini-fast`、`gemini-thinking`、`gemini-pro`）。
-  - `POST http://127.0.0.1:18961/v1/chat/completions`：支持 `messages`（`system`/`user`/`assistant`，字符串或文本片段数组）、`stream: false`（标准 `chat.completion` JSON）与 `stream: true`（OpenAI SSE chunk + `data: [DONE]`）。
-  - **模型别名映射**：`castor-gemini`/`gemini-auto`/`auto` 保持当前模型；`gemini-fast`/`fast` -> `Fast`；`gemini-thinking`/`thinking` -> `Thinking`；`gemini-pro`/`pro` -> `Pro`；其余自定义模型名透传。
-  - **多轮续接与阅后即焚**：支持通过请求头 `X-Castor-Chat-Id`（或请求体 `chat_id`）续接指定会话（仅发送最新一轮用户输入），并在响应头返回 `X-Castor-Chat-Id` 与 `X-Castor-Chat-Url`；可选请求头 `X-Castor-Ephemeral: true` 在提取完成后自动关闭后台标签页。
-  - **可选 Bearer 鉴权与错误映射**：设置 `CASTOR_OPENAI_API_KEY`（或 `--openai-api-key`）后 `/v1/*` 校验 `Authorization: Bearer <key>`（未设置时仅放行本地回环）；状态映射为 HTTP `409`（`needs_human_approval`）、`504`（`timeout`）、`502`（`error`）、`400`（`invalid_request`）、`401`（`invalid_api_key`）。
 - **健康检查**：`GET http://127.0.0.1:18961/health`
 
 兼容仅支持旧版 SSE 的客户端配置：
@@ -204,22 +198,12 @@ node C:\path\to\Castor\packages\server\dist\index.js
 }
 ```
 
-使用 `curl` 验证 HTTP 服务存活状态与本地 OpenAI Chat 兼容调用：
+使用 `curl` 验证 HTTP 服务存活状态：
 
 ```bash
 curl -s http://127.0.0.1:18961/health
 # 预期输出：{"ok":true}
-
-# 列出可用 OpenAI 模型别名
-curl -s http://127.0.0.1:18961/v1/models
-
-# 单轮非流式调用，并通过响应头获取 X-Castor-Chat-Id 供下一轮续接
-curl -i -s http://127.0.0.1:18961/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model":"gemini-thinking","messages":[{"role":"user","content":"用一句话解释 Castor"}],"stream":false}'
 ```
-
-任意 OpenAI SDK / 通用客户端只需将 `baseURL` 指向 `http://127.0.0.1:18961/v1`（若设置了 `CASTOR_OPENAI_API_KEY` 则填入对应 `apiKey`，否则可填任意占位串）即可直接复用本地已登录的 Gemini Web 会话。
 
 ---
 
@@ -236,7 +220,6 @@ curl -i -s http://127.0.0.1:18961/v1/chat/completions \
 | `--queue-path <path>` | `CASTOR_QUEUE_PATH` | `<policy 同目录>/.castor-queues.json` | 后端权威持久化消息队列文件路径 |
 | `--snapshot-path <path>` | `CASTOR_SNAPSHOT_PATH` | `<policy 同目录>/.castor-snapshots.json` | 终态快照持久化路径（最多 50 条、单条 200KB 截断，重启恢复） |
 | `--attachment-root <dir>` | `CASTOR_ATTACHMENT_ROOTS` | 未限制（仍拦截敏感文件） | 可选附件本地根目录白名单（多次传入或逗号/路径分隔） |
-| `--openai-api-key <key>` | `CASTOR_OPENAI_API_KEY` | 未设置（本地回环开放） | `/v1/*` OpenAI 兼容端点可选 Bearer 鉴权密钥 |
 | `--account <n>` | `CASTOR_ACCOUNT_INDEX` | 未设置 | 默认 Google 账号索引（对应 `/u/<n>` 路由） |
 | `--http` | — | `false` | 启用 HTTP Streamable + SSE MCP 服务 |
 | `--http-port <port>` | `CASTOR_HTTP_PORT` | `18961` | 指定 HTTP 监听端口；设置后自动开启 `--http` |

@@ -91,9 +91,6 @@ async function main(): Promise<void> {
       host: config.wsHost,
       port: config.httpPort,
       version: config.serverVersion,
-      ...(config.openaiApiKey !== undefined
-        ? { openaiApiKey: config.openaiApiKey }
-        : {}),
     });
     closeHttpServer = httpHandle.close;
   } else {
