@@ -9,6 +9,7 @@ export interface CastorServerConfig {
   policyPath: string;
   historyPath: string;
   queuePath: string;
+  queueBlobDir?: string;
   snapshotPath: string;
   defaultAccountIndex?: number;
   httpEnabled: boolean;
@@ -56,6 +57,7 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
   let cliPolicy: string | undefined;
   let cliHistory: string | undefined;
   let cliQueue: string | undefined;
+  let cliQueueBlobDir: string | undefined;
   let cliSnapshot: string | undefined;
   let cliAccount: number | undefined;
   let cliHttp = false;
@@ -74,6 +76,8 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
       cliHistory = path.resolve(argv[++i]!);
     } else if (arg === "--queue-path" && argv[i + 1]) {
       cliQueue = path.resolve(argv[++i]!);
+    } else if (arg === "--queue-blob-dir" && argv[i + 1]) {
+      cliQueueBlobDir = path.resolve(argv[++i]!);
     } else if (arg === "--snapshot-path" && argv[i + 1]) {
       cliSnapshot = path.resolve(argv[++i]!);
     } else if (arg === "--account" && argv[i + 1]) {
@@ -102,6 +106,9 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
     : undefined;
   const envQueue = process.env.CASTOR_QUEUE_PATH
     ? path.resolve(process.env.CASTOR_QUEUE_PATH)
+    : undefined;
+  const envQueueBlobDir = process.env.CASTOR_QUEUE_BLOB_DIR
+    ? path.resolve(process.env.CASTOR_QUEUE_BLOB_DIR)
     : undefined;
   const envSnapshot = process.env.CASTOR_SNAPSHOT_PATH
     ? path.resolve(process.env.CASTOR_SNAPSHOT_PATH)
@@ -140,6 +147,9 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
     envQueue ??
     path.resolve(path.dirname(policyPath), ".castor-queues.json");
 
+  const queueBlobDir =
+    options.overrides?.queueBlobDir ?? cliQueueBlobDir ?? envQueueBlobDir;
+
   const snapshotPath =
     options.overrides?.snapshotPath ??
     cliSnapshot ??
@@ -173,6 +183,7 @@ export function loadConfig(options: LoadConfigOptions = {}): CastorServerConfig 
     policyPath,
     historyPath,
     queuePath,
+    ...(queueBlobDir !== undefined ? { queueBlobDir } : {}),
     snapshotPath,
     ...(defaultAccountIndex !== undefined && defaultAccountIndex >= 0
       ? { defaultAccountIndex }

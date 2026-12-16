@@ -4,6 +4,7 @@ import { injectAttachments } from "./attachmentInjector.js";
 import { readActiveModel, switchActiveModel } from "./modelSwitcher.js";
 import {
   isVisibleElement,
+  queryAllProbe,
   queryProbe,
   resolveEditableElement,
 } from "./selectors.js";
@@ -382,6 +383,7 @@ export async function restoreCurrentEditorText(text: string): Promise<boolean> {
 async function restoreDraftAfterSendClear(
   savedDraft: string,
   fallbackTarget: HTMLElement,
+  waitForChipsClear = false,
 ): Promise<void> {
   if (savedDraft.trim().length === 0) {
     return;
@@ -390,7 +392,14 @@ async function restoreDraftAfterSendClear(
     timeoutMs: DRAFT_CLEAR_WAIT_MS,
     evaluate: () => {
       const liveTarget = findVisibleEditorTarget() ?? fallbackTarget;
-      return getEditableValue(liveTarget).trim().length === 0;
+      const textCleared = getEditableValue(liveTarget).trim().length === 0;
+      if (!textCleared) {
+        return false;
+      }
+      if (waitForChipsClear) {
+        return queryAllProbe("attachmentChip", document).count === 0;
+      }
+      return true;
     },
     onTimeout: () => false,
   });
@@ -400,7 +409,9 @@ async function restoreDraftAfterSendClear(
 async function triggerPromptSubmit(
   target: HTMLElement,
   prompt: string,
+  hasAttachments = false,
 ): Promise<{ ok: boolean; error?: string }> {
+  const hasPromptText = prompt.trim().length > 0;
   const isMultiline = /[\r\n]/.test(prompt);
   const waitTimeoutMs = isDocumentUnfocusedOrHidden()
     ? UNFOCUSED_SEND_BUTTON_WAIT_MS
@@ -443,17 +454,19 @@ async function triggerPromptSubmit(
     }
   }
 
-  let nudgeTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-    nudgeTimer = null;
-    target.dispatchEvent(
-      new InputEvent("input", {
-        bubbles: true,
-        cancelable: true,
-        inputType: isMultiline ? "insertFromPaste" : "insertText",
-        data: isMultiline ? null : prompt,
-      }),
-    );
-  }, SEND_NUDGE_DELAY_MS);
+  let nudgeTimer: ReturnType<typeof setTimeout> | null = hasPromptText
+    ? setTimeout(() => {
+        nudgeTimer = null;
+        target.dispatchEvent(
+          new InputEvent("input", {
+            bubbles: true,
+            cancelable: true,
+            inputType: isMultiline ? "insertFromPaste" : "insertText",
+            data: isMultiline ? null : prompt,
+          }),
+        );
+      }, SEND_NUDGE_DELAY_MS)
+    : null;
 
   let enabledSendBtn: HTMLElement | null = null;
   try {
@@ -478,6 +491,7 @@ async function triggerPromptSubmit(
   const stopLingeringBeforeEnter = Boolean(
     queryProbe("stopButton", document, { visibleOnly: true }).element,
   );
+  const chipsBeforeEnter = queryAllProbe("attachmentChip", document).count;
 
   target.focus();
   const enterInit: KeyboardEventInit = {
@@ -498,13 +512,21 @@ async function triggerPromptSubmit(
     visibleOnly: true,
   });
   const remaining = getEditableValue(target).trim();
+  const chipsAfterEnter = queryAllProbe("attachmentChip", document).count;
   const stopTriggeredByEnter =
     Boolean(stopProbe.element) && !stopLingeringBeforeEnter;
+  const textSubmitted = hasPromptText && remaining.length === 0;
+  const attachmentChipsCleared =
+    !hasPromptText &&
+    hasAttachments &&
+    chipsBeforeEnter > 0 &&
+    chipsAfterEnter === 0;
 
   if (
     stopTriggeredByEnter ||
     streamingProbe.element ||
-    remaining.length === 0
+    textSubmitted ||
+    attachmentChipsCleared
   ) {
     return { ok: true };
   }
@@ -519,6 +541,17 @@ export async function injectAndSendPrompt(
   prompt: string,
   options?: InjectPromptOptions,
 ): Promise<InjectPromptResult> {
+  const hasPromptText = prompt.trim().length > 0;
+  const hasAttachments = Boolean(
+    options?.attachments && options.attachments.length > 0,
+  );
+  if (!hasPromptText && !hasAttachments) {
+    return {
+      ok: false,
+      error: "Prompt and attachments are both empty",
+    };
+  }
+
   await dismissNoticeDialogsIfNeeded();
 
   let activeModel = readActiveModel();
@@ -573,13 +606,19 @@ export async function injectAndSendPrompt(
   const shouldPreserveDraft = Boolean(
     options?.preserveDraft && savedDraft.trim().length > 0,
   );
+  const waitForChipsClear =
+    shouldPreserveDraft &&
+    !hasPromptText &&
+    queryAllProbe("attachmentChip", document).count > 0;
 
   clearEditable(target);
-  await insertPromptText(target, prompt);
+  if (hasPromptText) {
+    await insertPromptText(target, prompt);
+  }
 
-  const submitResult = await triggerPromptSubmit(target, prompt);
+  const submitResult = await triggerPromptSubmit(target, prompt, hasAttachments);
   if (submitResult.ok && shouldPreserveDraft) {
-    await restoreDraftAfterSendClear(savedDraft, target);
+    await restoreDraftAfterSendClear(savedDraft, target, waitForChipsClear);
   } else if (!submitResult.ok && shouldPreserveDraft) {
     await restoreCurrentEditorText(savedDraft);
   }

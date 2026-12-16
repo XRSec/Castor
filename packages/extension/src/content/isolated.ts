@@ -5,6 +5,17 @@ import {
   type RiskGuardSnapshot,
   type SessionObservedReason,
 } from "@castor/shared";
+import { injectAttachments } from "../dom/attachmentInjector.js";
+import {
+  captureComposerAttachments,
+  clearComposerAttachments,
+  countComposerAttachmentChips,
+  hasComposerAttachments,
+  resetComposerAttachmentCache,
+  seedComposerAttachments,
+  startComposerAttachmentTracker,
+  stopComposerAttachmentTracker,
+} from "../dom/composerAttachments.js";
 import { extractLatestMarkdown } from "../dom/extractor.js";
 import {
   clearCurrentEditor,
@@ -29,6 +40,7 @@ import {
   type MainWorldRiskSignalDetail,
   type OpenChatsResponse,
   type QueueActionResponse,
+  type QueueAttachmentsResponse,
   type RiskGuardStateResponse,
   type ScrapeSidebarTopResponse,
   type SendPromptContentResponse,
@@ -115,6 +127,7 @@ declare global {
 
   function shutdownIsolatedRuntime(): void {
     fsm.stop();
+    stopComposerAttachmentTracker();
     autoScroll?.stop();
     autoScroll = null;
     queueUi?.unmount();
@@ -336,6 +349,7 @@ declare global {
       }
       devmodeUi?.update(fsm.getSnapshot());
       if (chatChanged || routeChanged) {
+        resetComposerAttachmentCache();
         syncQueueFromBackground();
       } else {
         syncQueueUiPageState();
@@ -408,7 +422,8 @@ declare global {
   function syncQueueUiPageState(): void {
     queueUi?.setPageState({
       isBusy: isPageBusyForQueue(),
-      hasDraft: readCurrentEditorText().trim().length > 0,
+      hasDraft:
+        readCurrentEditorText().trim().length > 0 || hasComposerAttachments(),
     });
   }
 
@@ -421,24 +436,44 @@ declare global {
     }
   }
 
-  async function enqueuePromptText(rawText: string): Promise<void> {
+  async function enqueuePromptFromComposer(rawText: string): Promise<void> {
     const text = rawText.trim();
-    if (!text || enqueueInFlight) {
+    const hasAttachments = hasComposerAttachments();
+    if ((!text && !hasAttachments) || enqueueInFlight) {
       return;
     }
     enqueueInFlight = true;
     try {
+      const captured = await captureComposerAttachments();
+      if (!captured.ok) {
+        console.warn(
+          "[castor] Failed to capture composer attachments for queue:",
+          captured.error,
+        );
+        return;
+      }
+      if (!text && captured.attachments.length === 0) {
+        return;
+      }
       const chatId = parseGeminiUrl(window.location.href).chatId;
       const res = await safeSendRuntimeMessage<QueueActionResponse>(
         {
           type: "castor:queueEnqueue",
           ...(chatId ? { chatId } : {}),
           text,
+          ...(captured.attachments.length > 0
+            ? { attachments: captured.attachments }
+            : {}),
         },
         shutdownIsolatedRuntime,
       );
       if (res?.ok) {
-        clearCurrentEditor();
+        if (text.length > 0) {
+          clearCurrentEditor();
+        }
+        if (captured.attachments.length > 0) {
+          await clearComposerAttachments();
+        }
         if (res.queue) {
           applyQueueUpdateIfMatches(res.queue);
         }
@@ -463,15 +498,40 @@ declare global {
   async function refillQueueItemToInput(
     itemId: string,
     text: string,
+    hasAttachments?: boolean,
   ): Promise<void> {
-    const current = readCurrentEditorText();
-    const nextText =
-      current.trim().length > 0 ? `${current.trimEnd()}\n${text}` : text;
-    const restored = await restoreCurrentEditorText(nextText);
-    if (!restored) {
-      return;
-    }
     const chatId = parseGeminiUrl(window.location.href).chatId;
+    if (hasAttachments) {
+      const attRes = await safeSendRuntimeMessage<QueueAttachmentsResponse>(
+        {
+          type: "castor:queueGetAttachments",
+          ...(chatId ? { chatId } : {}),
+          itemId,
+        },
+        shutdownIsolatedRuntime,
+      );
+      if (!attRes?.ok || !attRes.attachments || attRes.attachments.length === 0) {
+        return;
+      }
+      seedComposerAttachments(attRes.attachments);
+      const injectRes = await injectAttachments(attRes.attachments);
+      if (!injectRes.ok) {
+        resetComposerAttachmentCache();
+        return;
+      }
+    }
+
+    if (text.trim().length > 0) {
+      const current = readCurrentEditorText();
+      const nextText =
+        current.trim().length > 0 ? `${current.trimEnd()}\n${text}` : text;
+      const restored = await restoreCurrentEditorText(nextText);
+      if (!restored) {
+        syncQueueUiPageState();
+        return;
+      }
+    }
+
     await sendQueueAction({
       type: "castor:queueRemove",
       ...(chatId ? { chatId } : {}),
@@ -528,7 +588,7 @@ declare global {
 
   queueUi = new CastorQueueUi({
     onEnqueueFromInput: () => {
-      void enqueuePromptText(readCurrentEditorText());
+      void enqueuePromptFromComposer(readCurrentEditorText());
     },
     onRemove: (itemId) => {
       const chatId = parseGeminiUrl(window.location.href).chatId;
@@ -556,8 +616,8 @@ declare global {
         text,
       });
     },
-    onRefill: (itemId, text) => {
-      void refillQueueItemToInput(itemId, text);
+    onRefill: (itemId, text, hasAttachments) => {
+      void refillQueueItemToInput(itemId, text, hasAttachments);
     },
     onClear: () => {
       const chatId = parseGeminiUrl(window.location.href).chatId;
@@ -878,13 +938,14 @@ declare global {
         isBusy: isPageBusyForQueue(),
         isInInputEditor: isEventInInputEditor(event),
         editorText,
+        hasComposerAttachments: hasComposerAttachments(),
       })
     ) {
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
       if (!enqueueInFlight) {
-        void enqueuePromptText(editorText);
+        void enqueuePromptFromComposer(editorText);
       }
     }
   };
@@ -923,6 +984,9 @@ declare global {
   window.addEventListener("beforeunload", onWindowBeforeUnload);
 
   fsm.start();
+  startComposerAttachmentTracker(() => {
+    syncQueueUiPageState();
+  });
   autoScroll.start();
   if (
     initialParsed.isGemini &&
@@ -1009,10 +1073,23 @@ declare global {
               sendResponse(busyResponse);
               return false;
             }
+            if (countComposerAttachmentChips() > 0) {
+              const blockedResponse: SendPromptContentResponse = {
+                ok: false,
+                busy: false,
+                blockedByDraftAttachments: true,
+                error: "输入框中有未入队的附件，已暂停自动发送以避免混发",
+              };
+              sendResponse(blockedResponse);
+              return false;
+            }
             autoScroll?.forceScrollToBottom("queued_prompt");
             void fsm
               .dispatchPromptWithAck(message.prompt, injectAndSendPrompt, {
                 preserveDraft: true,
+                ...(message.attachments?.length
+                  ? { attachments: message.attachments }
+                  : {}),
               })
               .then((result) => {
                 const response: SendPromptContentResponse = result;
@@ -1100,6 +1177,7 @@ declare global {
           case "castor:getDraftStatus": {
             const response: DraftStatusContentResponse = {
               draftLength: readCurrentEditorText().trim().length,
+              attachmentCount: countComposerAttachmentChips(),
               isBusy: fsm.isBusy(),
             };
             sendResponse(response);

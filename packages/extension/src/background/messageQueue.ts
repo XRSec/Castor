@@ -1,17 +1,26 @@
-import type {
-  ChatQueueState,
-  DaemonQueueClaimResult,
-  DaemonQueueEnqueueResult,
-  DaemonQueueMigrateResult,
-  DaemonQueueResult,
-  DaemonQueueSnapshotResult,
-  RpcMethod,
+import {
+  MAX_ATTACHMENTS_TOTAL_BYTES,
+  MAX_ATTACHMENT_COUNT,
+  MAX_ATTACHMENT_FILE_BYTES,
+  type ChatQueueState,
+  type DaemonQueueClaimResult,
+  type DaemonQueueEnqueueResult,
+  type DaemonQueueGetAttachmentsResult,
+  type DaemonQueueMigrateResult,
+  type DaemonQueueResult,
+  type DaemonQueueSnapshotResult,
+  type EncodedAttachment,
+  type QueuedAttachmentMeta,
+  type RpcMethod,
 } from "@castor/shared";
 import type { ChatQueueSnapshot, QueuedMessageItem } from "../shared/messages.js";
 import { isPendingChatId } from "./tabPool.js";
 
 export const MESSAGE_QUEUE_STORAGE_KEY = "castor_message_queue_v1";
 export const MESSAGE_QUEUE_OFFLINE_IDS_KEY = "castor_message_queue_offline_ids_v1";
+export const MESSAGE_QUEUE_OFFLINE_ATTACHMENTS_KEY =
+  "castor_message_queue_offline_attachments_v1";
+export const OFFLINE_ATTACHMENT_BUFFER_MAX_BYTES = 4 * 1024 * 1024;
 
 const COLD_START_PAUSE_REASON =
   "扩展后台重启，为防止重复发送已自动暂停队列";
@@ -84,8 +93,19 @@ export function resolveQueueChatKey(
   throw new Error("Cannot resolve queue chatKey without tabId or real chatId");
 }
 
+function cloneEncodedAttachment(att: EncodedAttachment): EncodedAttachment {
+  return { ...att };
+}
+
 function cloneItem(item: QueuedMessageItem): QueuedMessageItem {
-  return { ...item };
+  const attachments =
+    item.attachments && item.attachments.length > 0
+      ? item.attachments.map((att) => ({ ...att }))
+      : undefined;
+  return {
+    ...item,
+    ...(attachments ? { attachments } : {}),
+  };
 }
 
 function cloneSnapshot(entry: InternalQueueEntry): ChatQueueSnapshot {
@@ -96,6 +116,40 @@ function cloneSnapshot(entry: InternalQueueEntry): ChatQueueSnapshot {
     ...(entry.pauseReason !== undefined ? { pauseReason: entry.pauseReason } : {}),
     updatedAt: entry.updatedAt,
   };
+}
+
+function normalizeStoredAttachments(
+  raw: unknown,
+): QueuedAttachmentMeta[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return undefined;
+  }
+  const metas: QueuedAttachmentMeta[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    if (
+      typeof rec.id === "string" &&
+      rec.id.length > 0 &&
+      typeof rec.name === "string" &&
+      rec.name.length > 0 &&
+      typeof rec.mimeType === "string" &&
+      rec.mimeType.length > 0 &&
+      typeof rec.sizeBytes === "number" &&
+      Number.isInteger(rec.sizeBytes) &&
+      rec.sizeBytes > 0
+    ) {
+      metas.push({
+        id: rec.id,
+        name: rec.name,
+        mimeType: rec.mimeType,
+        sizeBytes: rec.sizeBytes,
+      });
+    }
+  }
+  return metas.length > 0 ? metas : undefined;
 }
 
 function normalizeStoredItem(raw: unknown): QueuedMessageItem | null {
@@ -110,9 +164,11 @@ function normalizeStoredItem(raw: unknown): QueuedMessageItem | null {
   ) {
     return null;
   }
+  const attachments = normalizeStoredAttachments(rec.attachments);
   return {
     id: rec.id,
     text: rec.text,
+    ...(attachments ? { attachments } : {}),
     createdAt: rec.createdAt,
     status: rec.status === "dispatching" ? "dispatching" : "pending",
     ...(typeof rec.dispatchTabId === "number"
@@ -124,6 +180,80 @@ function normalizeStoredItem(raw: unknown): QueuedMessageItem | null {
   };
 }
 
+function validateEncodedAttachments(
+  attachments: readonly EncodedAttachment[],
+): number {
+  if (attachments.length > MAX_ATTACHMENT_COUNT) {
+    throw new Error(
+      `Attachment count ${attachments.length} exceeds limit (${MAX_ATTACHMENT_COUNT})`,
+    );
+  }
+  let totalBytes = 0;
+  for (const att of attachments) {
+    if (!att.name.trim() || !att.mimeType.trim() || !att.base64.trim()) {
+      throw new Error("Queued attachment must have non-empty name, mimeType, and base64");
+    }
+    if (!Number.isInteger(att.sizeBytes) || att.sizeBytes <= 0) {
+      throw new Error(`Attachment "${att.name}" has invalid sizeBytes`);
+    }
+    if (att.sizeBytes > MAX_ATTACHMENT_FILE_BYTES) {
+      throw new Error(
+        `Attachment "${att.name}" exceeds max file size (${MAX_ATTACHMENT_FILE_BYTES} bytes)`,
+      );
+    }
+    totalBytes += att.sizeBytes;
+  }
+  if (totalBytes > MAX_ATTACHMENTS_TOTAL_BYTES) {
+    throw new Error(
+      `Total attachments size exceeds limit (${MAX_ATTACHMENTS_TOTAL_BYTES} bytes)`,
+    );
+  }
+  return totalBytes;
+}
+
+function normalizeOfflineAttachmentsMap(
+  raw: unknown,
+): Map<string, EncodedAttachment[]> {
+  const out = new Map<string, EncodedAttachment[]>();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return out;
+  }
+  for (const [itemId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!itemId || !Array.isArray(value)) {
+      continue;
+    }
+    const valid: EncodedAttachment[] = [];
+    for (const entry of value) {
+      if (!entry || typeof entry !== "object") {
+        continue;
+      }
+      const rec = entry as Record<string, unknown>;
+      if (
+        typeof rec.name === "string" &&
+        rec.name.length > 0 &&
+        typeof rec.mimeType === "string" &&
+        rec.mimeType.length > 0 &&
+        typeof rec.base64 === "string" &&
+        rec.base64.length > 0 &&
+        typeof rec.sizeBytes === "number" &&
+        Number.isInteger(rec.sizeBytes) &&
+        rec.sizeBytes > 0
+      ) {
+        valid.push({
+          name: rec.name,
+          mimeType: rec.mimeType,
+          base64: rec.base64,
+          sizeBytes: rec.sizeBytes,
+        });
+      }
+    }
+    if (valid.length > 0) {
+      out.set(itemId, valid);
+    }
+  }
+  return out;
+}
+
 function isTransportError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return /not connected|closed|timeout|disconnected/i.test(msg);
@@ -132,6 +262,7 @@ function isTransportError(err: unknown): boolean {
 export class MessageQueueStore {
   private readonly queues = new Map<string, InternalQueueEntry>();
   private readonly offlinePendingIds = new Set<string>();
+  private readonly offlineAttachments = new Map<string, EncodedAttachment[]>();
   private readonly storage: QueueStorageAdapter;
   private readonly backend?: QueueBackendClient;
   private readonly now: () => number;
@@ -166,6 +297,9 @@ export class MessageQueueStore {
   private async loadAndRecover(): Promise<void> {
     const rawQueuesResult = await this.storage.get(MESSAGE_QUEUE_STORAGE_KEY);
     const rawOfflineResult = await this.storage.get(MESSAGE_QUEUE_OFFLINE_IDS_KEY);
+    const rawOfflineAttResult = await this.storage.get(
+      MESSAGE_QUEUE_OFFLINE_ATTACHMENTS_KEY,
+    );
     const rawOfflineIds = rawOfflineResult?.[MESSAGE_QUEUE_OFFLINE_IDS_KEY];
     if (Array.isArray(rawOfflineIds)) {
       for (const id of rawOfflineIds) {
@@ -174,8 +308,15 @@ export class MessageQueueStore {
         }
       }
     }
+    const loadedOfflineAtts = normalizeOfflineAttachmentsMap(
+      rawOfflineAttResult?.[MESSAGE_QUEUE_OFFLINE_ATTACHMENTS_KEY],
+    );
+    for (const [id, atts] of loadedOfflineAtts.entries()) {
+      this.offlineAttachments.set(id, atts);
+    }
 
     const rawMap = rawQueuesResult?.[MESSAGE_QUEUE_STORAGE_KEY];
+    const presentItemIds = new Set<string>();
     let needsPersist = false;
     if (rawMap && typeof rawMap === "object" && !Array.isArray(rawMap)) {
       for (const [chatKey, rawEntry] of Object.entries(
@@ -201,6 +342,7 @@ export class MessageQueueStore {
             delete item.dispatchTabId;
             delete item.dispatchStartedAt;
           }
+          presentItemIds.add(item.id);
           items.push(item);
         }
         if (items.length === 0) {
@@ -226,6 +368,12 @@ export class MessageQueueStore {
         });
       }
     }
+    for (const id of Array.from(this.offlineAttachments.keys())) {
+      if (!presentItemIds.has(id)) {
+        this.offlineAttachments.delete(id);
+        needsPersist = true;
+      }
+    }
     this.initialized = true;
     if (needsPersist) {
       await this.persist();
@@ -237,15 +385,32 @@ export class MessageQueueStore {
     for (const [chatKey, entry] of this.queues.entries()) {
       queuesPayload[chatKey] = cloneSnapshot(entry);
     }
+    const offlineAttPayload: Record<string, EncodedAttachment[]> = {};
+    for (const [itemId, atts] of this.offlineAttachments.entries()) {
+      if (atts.length > 0) {
+        offlineAttPayload[itemId] = atts.map(cloneEncodedAttachment);
+      }
+    }
     const payload = {
       [MESSAGE_QUEUE_STORAGE_KEY]: queuesPayload,
       [MESSAGE_QUEUE_OFFLINE_IDS_KEY]: Array.from(this.offlinePendingIds),
+      [MESSAGE_QUEUE_OFFLINE_ATTACHMENTS_KEY]: offlineAttPayload,
     };
     this.persistChain = this.persistChain.then(
       () => this.storage.set(payload),
       () => this.storage.set(payload),
     );
     return this.persistChain;
+  }
+
+  private computeOfflineBufferBytes(): number {
+    let total = 0;
+    for (const atts of this.offlineAttachments.values()) {
+      for (const att of atts) {
+        total += att.sizeBytes;
+      }
+    }
+    return total;
   }
 
   private canUseBackend(): boolean {
@@ -316,19 +481,30 @@ export class MessageQueueStore {
     for (const [chatKey, entry] of this.queues.entries()) {
       for (const item of entry.items) {
         if (!backendItemIds.has(item.id) && this.offlinePendingIds.has(item.id)) {
+          const bufferedAttachments = this.offlineAttachments.get(item.id);
           const enqueued = await this.backend.callDaemon<DaemonQueueEnqueueResult>(
             "daemon.queueEnqueue",
-            { chatKey, text: item.text, id: item.id, createdAt: item.createdAt },
+            {
+              chatKey,
+              text: item.text,
+              id: item.id,
+              createdAt: item.createdAt,
+              ...(bufferedAttachments && bufferedAttachments.length > 0
+                ? { attachments: bufferedAttachments }
+                : {}),
+            },
           );
           backendQueues[chatKey] = enqueued.queue;
           backendItemIds.add(item.id);
           this.offlinePendingIds.delete(item.id);
+          this.offlineAttachments.delete(item.id);
         }
       }
     }
 
     this.queues.clear();
     this.offlinePendingIds.clear();
+    this.offlineAttachments.clear();
     const updated: ChatQueueSnapshot[] = [];
     for (const q of Object.values(backendQueues)) {
       updated.push(this.applyAuthoritativeQueue(q));
@@ -362,18 +538,27 @@ export class MessageQueueStore {
   async enqueue(
     chatKey: string,
     text: string,
+    attachments?: EncodedAttachment[],
   ): Promise<{ queue: ChatQueueSnapshot; item: QueuedMessageItem }> {
     await this.init();
-    if (text.trim().length === 0) {
+    const atts = attachments ?? [];
+    if (text.trim().length === 0 && atts.length === 0) {
       throw new Error("Cannot enqueue empty or whitespace-only message");
     }
+    const incomingBytes = atts.length > 0 ? validateEncodedAttachments(atts) : 0;
     const id = this.generateId();
     const createdAt = this.now();
     if (this.canUseBackend() && this.backend) {
       try {
         const res = await this.backend.callDaemon<DaemonQueueEnqueueResult>(
           "daemon.queueEnqueue",
-          { chatKey, text, id, createdAt },
+          {
+            chatKey,
+            text,
+            id,
+            createdAt,
+            ...(atts.length > 0 ? { attachments: atts } : {}),
+          },
         );
         const queue = this.applyAuthoritativeQueue(res.queue);
         await this.persist();
@@ -385,7 +570,30 @@ export class MessageQueueStore {
       }
     }
 
-    const item: QueuedMessageItem = { id, text, createdAt, status: "pending" };
+    let attachmentMetas: QueuedAttachmentMeta[] | undefined;
+    if (atts.length > 0) {
+      const currentBuffered = this.computeOfflineBufferBytes();
+      if (currentBuffered + incomingBytes > OFFLINE_ATTACHMENT_BUFFER_MAX_BYTES) {
+        throw new Error(
+          `Offline attachment buffer limit (${OFFLINE_ATTACHMENT_BUFFER_MAX_BYTES} bytes) exceeded; reconnect to Castor daemon or remove queued attachments`,
+        );
+      }
+      attachmentMetas = atts.map((att) => ({
+        id: this.generateId(),
+        name: att.name,
+        mimeType: att.mimeType,
+        sizeBytes: att.sizeBytes,
+      }));
+      this.offlineAttachments.set(id, atts.map(cloneEncodedAttachment));
+    }
+
+    const item: QueuedMessageItem = {
+      id,
+      text,
+      ...(attachmentMetas ? { attachments: attachmentMetas } : {}),
+      createdAt,
+      status: "pending",
+    };
     this.offlinePendingIds.add(id);
     const existing = this.queues.get(chatKey);
     if (existing) {
@@ -419,6 +627,9 @@ export class MessageQueueStore {
         const stillPresent = res.queue.items.find((i) => i.id === itemId);
         const queue = this.applyAuthoritativeQueue(res.queue);
         this.offlinePendingIds.delete(itemId);
+        if (!stillPresent) {
+          this.offlineAttachments.delete(itemId);
+        }
         await this.persist();
         if (stillPresent) {
           return {
@@ -455,8 +666,11 @@ export class MessageQueueStore {
         error: "Cannot remove an item that is currently dispatching",
       };
     }
-    entry.items.splice(idx, 1);
+    const [removed] = entry.items.splice(idx, 1);
     this.offlinePendingIds.delete(itemId);
+    if (removed) {
+      this.offlineAttachments.delete(removed.id);
+    }
     entry.updatedAt = this.now();
     if (entry.items.length === 0) {
       this.queues.delete(chatKey);
@@ -539,12 +753,31 @@ export class MessageQueueStore {
     error?: string;
   }> {
     await this.init();
+    const cachedItem = this.queues.get(chatKey)?.items.find((i) => i.id === itemId);
     if (text.trim().length === 0) {
-      return {
-        edited: false,
-        queue: this.getOrEmptySnapshot(chatKey),
-        error: "Cannot save empty or whitespace-only message",
-      };
+      const hasKnownAttachments = (cachedItem?.attachments?.length ?? 0) > 0;
+      if (!this.canUseBackend() || !this.backend) {
+        if (!cachedItem) {
+          return {
+            edited: false,
+            queue: this.getOrEmptySnapshot(chatKey),
+            error: "Queue item not found",
+          };
+        }
+        if (!hasKnownAttachments) {
+          return {
+            edited: false,
+            queue: this.getOrEmptySnapshot(chatKey),
+            error: "Cannot save empty or whitespace-only message",
+          };
+        }
+      } else if (cachedItem && !hasKnownAttachments) {
+        return {
+          edited: false,
+          queue: this.getOrEmptySnapshot(chatKey),
+          error: "Cannot save empty or whitespace-only message",
+        };
+      }
     }
     if (this.canUseBackend() && this.backend) {
       try {
@@ -595,11 +828,19 @@ export class MessageQueueStore {
     await this.init();
     if (this.canUseBackend() && this.backend) {
       try {
-        const prevCount = this.queues.get(chatKey)?.items.length ?? 0;
+        const prevItems = this.queues.get(chatKey)?.items ?? [];
+        const prevCount = prevItems.length;
         const res = await this.backend.callDaemon<DaemonQueueResult>(
           "daemon.queueMutate",
           { chatKey, action: "clear" },
         );
+        const keptIds = new Set(res.queue.items.map((i) => i.id));
+        for (const prev of prevItems) {
+          if (!keptIds.has(prev.id)) {
+            this.offlinePendingIds.delete(prev.id);
+            this.offlineAttachments.delete(prev.id);
+          }
+        }
         const queue = this.applyAuthoritativeQueue(res.queue);
         await this.persist();
         return {
@@ -621,6 +862,7 @@ export class MessageQueueStore {
     for (const item of entry.items) {
       if (item.status !== "dispatching") {
         this.offlinePendingIds.delete(item.id);
+        this.offlineAttachments.delete(item.id);
       }
     }
     const clearedCount = entry.items.length - kept.length;
@@ -740,10 +982,50 @@ export class MessageQueueStore {
     return { migrated: true, queue: this.getOrEmptySnapshot(realChatId) };
   }
 
-  async claimNext(
+  async getAttachments(
+    chatKey: string,
+    itemId: string,
+  ): Promise<EncodedAttachment[]> {
+    await this.init();
+    if (this.canUseBackend() && this.backend) {
+      try {
+        const res =
+          await this.backend.callDaemon<DaemonQueueGetAttachmentsResult>(
+            "daemon.queue.getAttachments",
+            { chatKey, itemId },
+          );
+        return (res.attachments ?? []).map(cloneEncodedAttachment);
+      } catch (err) {
+        if (!isTransportError(err) && this.canUseBackend()) {
+          throw err;
+        }
+      }
+    }
+
+    const entry = this.queues.get(chatKey);
+    const item = entry?.items.find((i) => i.id === itemId);
+    if (!item) {
+      throw new Error(`Queue item "${itemId}" not found`);
+    }
+    if (!item.attachments || item.attachments.length === 0) {
+      return [];
+    }
+    const buffered = this.offlineAttachments.get(itemId);
+    if (!buffered || buffered.length === 0) {
+      throw new Error(
+        `Attachments unavailable offline for queue item "${itemId}"`,
+      );
+    }
+    return buffered.map(cloneEncodedAttachment);
+  }
+
+  async claimNextWithAttachments(
     chatKey: string,
     tabId: number,
-  ): Promise<QueuedMessageItem | null> {
+  ): Promise<{
+    item: QueuedMessageItem;
+    claimedAttachments?: EncodedAttachment[];
+  } | null> {
     await this.init();
     if (this.canUseBackend() && this.backend) {
       try {
@@ -753,7 +1035,17 @@ export class MessageQueueStore {
         );
         this.applyAuthoritativeQueue(res.queue);
         await this.persist();
-        return res.item ? cloneItem(res.item) : null;
+        if (!res.item) {
+          return null;
+        }
+        const claimedAttachments =
+          res.claimedAttachments && res.claimedAttachments.length > 0
+            ? res.claimedAttachments.map(cloneEncodedAttachment)
+            : undefined;
+        return {
+          item: cloneItem(res.item),
+          ...(claimedAttachments ? { claimedAttachments } : {}),
+        };
       } catch (err) {
         if (!isTransportError(err) && this.canUseBackend()) {
           throw err;
@@ -772,13 +1064,41 @@ export class MessageQueueStore {
     if (!head || head.status !== "pending") {
       return null;
     }
+    const buffered = this.offlineAttachments.get(head.id);
+    if (
+      head.attachments &&
+      head.attachments.length > 0 &&
+      (!buffered || buffered.length !== head.attachments.length)
+    ) {
+      entry.paused = true;
+      entry.pauseReason =
+        "附件保存在本地守护进程中，离线期间已暂停发送以避免丢失附件";
+      entry.updatedAt = this.now();
+      await this.persist();
+      return null;
+    }
     const ts = this.now();
     head.status = "dispatching";
     head.dispatchTabId = tabId;
     head.dispatchStartedAt = ts;
     entry.updatedAt = ts;
     await this.persist();
-    return cloneItem(head);
+    const claimedAttachments =
+      buffered && buffered.length > 0
+        ? buffered.map(cloneEncodedAttachment)
+        : undefined;
+    return {
+      item: cloneItem(head),
+      ...(claimedAttachments ? { claimedAttachments } : {}),
+    };
+  }
+
+  async claimNext(
+    chatKey: string,
+    tabId: number,
+  ): Promise<QueuedMessageItem | null> {
+    const claimed = await this.claimNextWithAttachments(chatKey, tabId);
+    return claimed ? claimed.item : null;
   }
 
   async ackDispatched(
@@ -793,6 +1113,7 @@ export class MessageQueueStore {
           { chatKey, itemId },
         );
         this.offlinePendingIds.delete(itemId);
+        this.offlineAttachments.delete(itemId);
         const queue = this.applyAuthoritativeQueue(res.queue);
         await this.persist();
         return queue;
@@ -809,6 +1130,7 @@ export class MessageQueueStore {
     }
     entry.items = entry.items.filter((i) => i.id !== itemId);
     this.offlinePendingIds.delete(itemId);
+    this.offlineAttachments.delete(itemId);
     entry.updatedAt = this.now();
     if (entry.items.length === 0) {
       this.queues.delete(chatKey);

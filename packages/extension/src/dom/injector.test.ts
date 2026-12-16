@@ -685,6 +685,104 @@ async function run(): Promise<void> {
     docShim.querySelectorAll = prevQsa;
   }
 
+  // 14. A-12: Pure-attachment submission (prompt === "" with attachments)
+  {
+    MockMutationObserver.resetStats();
+    editorPresent = true;
+    stopVisible = false;
+    editor = new MockNode("div", {
+      contenteditable: "true",
+      role: "textbox",
+    });
+    sendBtn = new MockButton({ "aria-label": "发送" });
+    const fileInput = new MockNode("input", { type: "file" });
+    let chipAttached = false;
+    const chipNode = new MockNode("uploader-file-preview");
+
+    const docShim = globalThis.document as unknown as {
+      querySelectorAll: (s: string) => unknown[];
+    };
+    const prevQsa = docShim.querySelectorAll;
+    docShim.querySelectorAll = (selector: string) => {
+      if (selector === 'input[type="file"]') return [fileInput];
+      if (selector === "uploader-file-preview") return chipAttached ? [chipNode] : [];
+      if (selector === 'button[aria-label*="发送" i]') return chipAttached ? [sendBtn] : [];
+      return prevQsa(selector);
+    };
+    fileInput.addEventListener("change", () => {
+      chipAttached = true;
+    });
+
+    const pureAttRes = await injectAndSendPrompt("", {
+      attachments: [
+        {
+          name: "diagram.png",
+          mimeType: "image/png",
+          base64: "iVBORw0KGgo=",
+          sizeBytes: 8,
+        },
+      ],
+      chipWaitMs: 0,
+    });
+    assertTrue(pureAttRes.ok, "Pure-attachment submission should succeed when send button enables");
+    assertEqual(pureAttRes.attachedCount, 1, "Pure-attachment should report attachedCount: 1");
+    assertEqual(sendBtn.clickCount, 1, "Send button should be clicked for pure-attachment prompt");
+    assertEqual(editor.textContent, "", "Pure-attachment prompt should not insert text");
+
+    // Empty prompt AND no attachments must fail fast
+    const bothEmptyRes = await injectAndSendPrompt("   ");
+    assertEqual(bothEmptyRes.ok, false, "Empty prompt without attachments must fail");
+
+    // Enter fallback for pure-attachment must NOT treat empty editor as success unless chips clear or stop/streaming appears
+    chipAttached = true;
+    sendBtn.disabled = true;
+    const prevQsa2 = docShim.querySelectorAll;
+    docShim.querySelectorAll = (selector: string) => {
+      if (selector === 'button[aria-label*="发送" i]') return [sendBtn];
+      return prevQsa2(selector);
+    };
+    const stalledPureAtt = await injectAndSendPrompt("", {
+      attachments: [
+        {
+          name: "diagram.png",
+          mimeType: "image/png",
+          base64: "iVBORw0KGgo=",
+          sizeBytes: 8,
+        },
+      ],
+      chipWaitMs: 0,
+    });
+    assertEqual(
+      stalledPureAtt.ok,
+      false,
+      "Pure-attachment Enter fallback must fail if send stays disabled and chips do not clear",
+    );
+
+    // Enter fallback succeeds when attachment chips clear on Enter
+    editor.addEventListener("keydown", () => {
+      chipAttached = false;
+    });
+    chipAttached = true;
+    const enterClearedRes = await injectAndSendPrompt("", {
+      attachments: [
+        {
+          name: "diagram.png",
+          mimeType: "image/png",
+          base64: "iVBORw0KGgo=",
+          sizeBytes: 8,
+        },
+      ],
+      chipWaitMs: 0,
+    });
+    assertEqual(
+      enterClearedRes.ok,
+      true,
+      "Pure-attachment Enter fallback should succeed when attachment chips clear",
+    );
+
+    docShim.querySelectorAll = prevQsa;
+  }
+
   console.log("[injector.test] PASS");
 }
 

@@ -4222,6 +4222,207 @@ async function testExtensionStatusRiskGuard(): Promise<void> {
   }
 }
 
+async function testQueueAttachmentsAndBlobs(): Promise<void> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "castor-queue-blob-test-"));
+  const policyPath = path.join(tmpDir, "policy.json");
+  fs.writeFileSync(policyPath, JSON.stringify({ version: 1, rules: [] }));
+
+  try {
+    const customBlobDir = path.join(tmpDir, "custom-blobs");
+    const cfgWithBlobDir = loadConfig({
+      argv: ["--policy", policyPath, "--queue-blob-dir", customBlobDir],
+    });
+    assert.equal(cfgWithBlobDir.queueBlobDir, customBlobDir);
+
+    const queueFilePath = path.join(tmpDir, ".castor-queues.json");
+    const store = new QueueStore(queueFilePath);
+    const expectedBlobDir = path.join(tmpDir, ".castor-queue-blobs");
+    assert.equal(store.getBlobDir(), expectedBlobDir);
+
+    const imgBytes = Buffer.from("fake-png-binary-payload-1234567890", "utf8");
+    const imgAtt = {
+      name: "diagram.png",
+      mimeType: "image/png",
+      base64: imgBytes.toString("base64"),
+      sizeBytes: imgBytes.length,
+    };
+    const txtBytes = Buffer.from("extra-note-content", "utf8");
+    const txtAtt = {
+      name: "note.txt",
+      mimeType: "text/plain",
+      base64: txtBytes.toString("base64"),
+      sizeBytes: txtBytes.length,
+    };
+
+    // Pure-attachment enqueue (empty text allowed)
+    const enq1 = store.enqueue({
+      chatKey: "tab:90",
+      text: "",
+      attachments: [imgAtt],
+      id: "att-item-1",
+      createdAt: 100,
+    });
+    assert.equal(enq1.item.text, "");
+    assert.equal(enq1.item.attachments?.length, 1);
+    const blobId1 = enq1.item.attachments![0]!.id;
+    assert.ok(fs.existsSync(path.join(expectedBlobDir, blobId1)), "Blob file written");
+
+    // Verify .castor-queues.json has metadata only and zero base64
+    const rawQueueJson = fs.readFileSync(queueFilePath, "utf8");
+    assert.ok(!rawQueueJson.includes(imgAtt.base64), "No base64 stored in .castor-queues.json");
+    assert.ok(rawQueueJson.includes("diagram.png"));
+
+    // Second item with text + attachment
+    const enq2 = store.enqueue({
+      chatKey: "tab:90",
+      text: "Check note",
+      attachments: [txtAtt],
+      id: "att-item-2",
+      createdAt: 200,
+    });
+    const blobId2 = enq2.item.attachments![0]!.id;
+
+    // Empty-text edit allowed when item has attachments; rejected on text-only item
+    const editedEmpty = store.mutate({
+      chatKey: "tab:90",
+      action: "edit",
+      itemId: "att-item-2",
+      text: "   ",
+    });
+    assert.equal(editedEmpty.items[1]?.attachments?.length, 1, "edit preserves attachments");
+
+    store.enqueue({ chatKey: "tab:90", text: "Text only", id: "txt-only", createdAt: 300 });
+    assert.throws(() => {
+      store.mutate({ chatKey: "tab:90", action: "edit", itemId: "txt-only", text: "   " });
+    });
+
+    // getAttachments reads blobs for refill
+    const refilled = store.getAttachments("tab:90", "att-item-1");
+    assert.equal(refilled.length, 1);
+    assert.equal(refilled[0]?.base64, imgAtt.base64);
+    assert.equal(refilled[0]?.name, "diagram.png");
+
+    // migrate preserves attachments & blob files
+    const mig = store.migrate("tab:90", "chat-att-1");
+    assert.equal(mig.migrated, true);
+    assert.ok(fs.existsSync(path.join(expectedBlobDir, blobId1)));
+    assert.ok(fs.existsSync(path.join(expectedBlobDir, blobId2)));
+
+    // claimNext returns claimedAttachments and crash recovery preserves attachments
+    const claimed = store.claimNext("chat-att-1", 90);
+    assert.equal(claimed.item?.id, "att-item-1");
+    assert.equal(claimed.claimedAttachments?.length, 1);
+    assert.equal(claimed.claimedAttachments?.[0]?.base64, imgAtt.base64);
+
+    // Plant an orphan blob file and verify load() sweeps orphan while preserving active blobs & attachments
+    const orphanBlobPath = path.join(expectedBlobDir, "orphan-blob-uuid");
+    fs.writeFileSync(orphanBlobPath, "stale");
+    const recoveredStore = new QueueStore(queueFilePath);
+    assert.ok(!fs.existsSync(orphanBlobPath), "Orphan blob swept on load");
+    assert.ok(fs.existsSync(path.join(expectedBlobDir, blobId1)), "Recovered blob kept");
+    const recoveredQ = recoveredStore.getQueue("chat-att-1");
+    assert.equal(recoveredQ.paused, true);
+    assert.equal(recoveredQ.items[0]?.status, "pending");
+    assert.equal(recoveredQ.items[0]?.attachments?.[0]?.id, blobId1);
+
+    // Unpause, claim & ack deletes blobId1; remove deletes txt-only; clear deletes blobId2
+    recoveredStore.mutate({ chatKey: "chat-att-1", action: "setPaused", paused: false });
+    const claimedAgain = recoveredStore.claimNext("chat-att-1", 90);
+    assert.equal(claimedAgain.claimedAttachments?.[0]?.base64, imgAtt.base64);
+    recoveredStore.ackDispatched("chat-att-1", "att-item-1");
+    assert.ok(!fs.existsSync(path.join(expectedBlobDir, blobId1)), "Ack deletes blob");
+
+    recoveredStore.mutate({ chatKey: "chat-att-1", action: "remove", itemId: "att-item-2" });
+    assert.ok(!fs.existsSync(path.join(expectedBlobDir, blobId2)), "Remove deletes blob");
+
+    // Test clearPending deletes blobs
+    const enqClear = recoveredStore.enqueue({
+      chatKey: "chat-att-1",
+      text: "",
+      attachments: [imgAtt],
+      id: "att-clear-1",
+    });
+    const clearBlobId = enqClear.item.attachments![0]!.id;
+    assert.ok(fs.existsSync(path.join(expectedBlobDir, clearBlobId)));
+    recoveredStore.mutate({ chatKey: "chat-att-1", action: "clear" });
+    assert.ok(!fs.existsSync(path.join(expectedBlobDir, clearBlobId)), "Clear deletes blob");
+
+    // Daemon WS RPC tests for attachments + daemon.queue.getAttachments
+    const daemonQueuePath = path.join(tmpDir, "daemon-att-queues.json");
+    const daemonConfig = loadConfig({
+      overrides: {
+        wsPort: 0,
+        policyPath,
+        historyPath: path.join(tmpDir, "daemon-att-chats.json"),
+        queuePath: daemonQueuePath,
+        snapshotPath: path.join(tmpDir, "daemon-att-snapshots.json"),
+      },
+    });
+    const daemon = new CastorDaemon(
+      daemonConfig,
+      new PolicyEngine(daemonConfig.policyPath),
+    );
+    await daemon.start();
+    const wsUrl = `ws://127.0.0.1:${daemon.getPort()}`;
+    const extWs = await openHelloWs(wsUrl, "extension", "ext-att-test");
+    const proxyWs = await openHelloWs(wsUrl, "proxy", "proxy-att-test");
+    try {
+      const enqRpc = await callWsRpc(extWs, "daemon.queueEnqueue", {
+        chatKey: "chat-rpc-att",
+        text: "",
+        attachments: [imgAtt],
+        id: "rpc-att-1",
+        createdAt: 500,
+      });
+      assert.equal(enqRpc.ok, true);
+      const enqItem = (enqRpc.result as { item: { attachments?: Array<{ id: string }> } }).item;
+      const rpcBlobId = enqItem.attachments?.[0]?.id;
+      assert.ok(rpcBlobId);
+
+      const unauthGetAtt = await callWsRpc(proxyWs, "daemon.queue.getAttachments", {
+        chatKey: "chat-rpc-att",
+        itemId: "rpc-att-1",
+      });
+      assert.equal(unauthGetAtt.ok, false);
+      assert.equal(unauthGetAtt.error?.code, "UNAUTHORIZED");
+
+      const getAtt = await callWsRpc(extWs, "daemon.queue.getAttachments", {
+        chatKey: "chat-rpc-att",
+        itemId: "rpc-att-1",
+      });
+      assert.equal(getAtt.ok, true);
+      const gotAtts = (getAtt.result as { attachments: Array<{ base64: string }> }).attachments;
+      assert.equal(gotAtts.length, 1);
+      assert.equal(gotAtts[0]?.base64, imgAtt.base64);
+
+      const claimRpc = await callWsRpc(extWs, "daemon.queueClaim", {
+        chatKey: "chat-rpc-att",
+        tabId: 77,
+      });
+      assert.equal(claimRpc.ok, true);
+      const claimedAtts = (claimRpc.result as { claimedAttachments?: Array<{ base64: string }> }).claimedAttachments;
+      assert.equal(claimedAtts?.length, 1);
+      assert.equal(claimedAtts?.[0]?.base64, imgAtt.base64);
+
+      const ackRpc = await callWsRpc(extWs, "daemon.queueAck", {
+        chatKey: "chat-rpc-att",
+        itemId: "rpc-att-1",
+      });
+      assert.equal(ackRpc.ok, true);
+      assert.ok(
+        !fs.existsSync(path.join(tmpDir, ".castor-queue-blobs", rpcBlobId!)),
+        "Daemon ack removes attachment blob",
+      );
+    } finally {
+      extWs.close();
+      proxyWs.close();
+      await daemon.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
   await testPolicyEngine();
   console.error("[selfTest] PASS policyEngine");
@@ -4243,6 +4444,9 @@ async function main(): Promise<void> {
 
   await testQueueStoreAndDaemonRpc();
   console.error("[selfTest] PASS queueStoreAndDaemonRpc");
+
+  await testQueueAttachmentsAndBlobs();
+  console.error("[selfTest] PASS queueAttachmentsAndBlobs");
 
   await testDaemonHistoryAndOfflineFindFallback();
   console.error("[selfTest] PASS daemonHistoryAndOfflineFindFallback");

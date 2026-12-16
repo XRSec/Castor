@@ -1,8 +1,15 @@
-import type { ChatQueueState, RpcMethod } from "@castor/shared";
+import type {
+  ChatQueueState,
+  EncodedAttachment,
+  QueuedAttachmentMeta,
+  RpcMethod,
+} from "@castor/shared";
 import { TurnState, type TurnState as TurnStateType } from "@castor/shared";
 import {
+  MESSAGE_QUEUE_OFFLINE_ATTACHMENTS_KEY,
   MESSAGE_QUEUE_STORAGE_KEY,
   MessageQueueStore,
+  OFFLINE_ATTACHMENT_BUFFER_MAX_BYTES,
   resolveQueueChatKey,
   type QueueBackendClient,
   type QueueStorageAdapter,
@@ -508,6 +515,256 @@ async function testBackendAuthoritativeAndOfflineSync(): Promise<void> {
   assertEqual(refreshed.items.length, 0, "getQueue reflects authoritative backend state");
 }
 
+async function testAttachmentsOfflineSyncAndCoordinator(): Promise<void> {
+  const storage = createMemoryStorage();
+  let connected = false;
+  const backendQueues = new Map<string, ChatQueueState>();
+  const backendBlobs = new Map<string, EncodedAttachment[]>();
+
+  const getOrInit = (chatKey: string): ChatQueueState => {
+    const existing = backendQueues.get(chatKey);
+    if (existing) return existing;
+    return { chatKey, items: [], paused: false, updatedAt: 1000 };
+  };
+
+  const backend: QueueBackendClient = {
+    isConnected: () => connected,
+    async callDaemon<TResult>(method: RpcMethod, params?: unknown): Promise<TResult> {
+      const p = (params ?? {}) as Record<string, unknown>;
+      if (method === "daemon.queueSnapshot") {
+        const queues: Record<string, ChatQueueState> = {};
+        for (const [k, v] of backendQueues.entries()) {
+          queues[k] = structuredClone(v);
+        }
+        return { queues } as TResult;
+      }
+      if (method === "daemon.queueGet") {
+        return { queue: structuredClone(getOrInit(String(p.chatKey))) } as TResult;
+      }
+      if (method === "daemon.queueEnqueue") {
+        const chatKey = String(p.chatKey);
+        const q = getOrInit(chatKey);
+        const rawAtts = (p.attachments as EncodedAttachment[] | undefined) ?? [];
+        const metas: QueuedAttachmentMeta[] | undefined =
+          rawAtts.length > 0
+            ? rawAtts.map((a, idx) => ({
+                id: `srv-blob-${p.id ?? "x"}-${idx}`,
+                name: a.name,
+                mimeType: a.mimeType,
+                sizeBytes: a.sizeBytes,
+              }))
+            : undefined;
+        const item = {
+          id: String(p.id ?? "srv-id"),
+          text: String(p.text ?? ""),
+          ...(metas ? { attachments: metas } : {}),
+          createdAt: Number(p.createdAt ?? 1000),
+          status: "pending" as const,
+        };
+        if (!q.items.some((i) => i.id === item.id)) {
+          q.items.push(item);
+          if (rawAtts.length > 0) {
+            backendBlobs.set(item.id, structuredClone(rawAtts));
+          }
+        }
+        q.updatedAt = 2000;
+        backendQueues.set(chatKey, q);
+        return { queue: structuredClone(q), item: structuredClone(item) } as TResult;
+      }
+      if (method === "daemon.queueMutate" && p.action === "setPaused") {
+        const chatKey = String(p.chatKey);
+        const q = getOrInit(chatKey);
+        q.paused = Boolean(p.paused);
+        if (q.paused && typeof p.pauseReason === "string") {
+          q.pauseReason = p.pauseReason;
+        } else if (!q.paused) {
+          delete q.pauseReason;
+        }
+        return { queue: structuredClone(q) } as TResult;
+      }
+      if (method === "daemon.queueMutate" && p.action === "edit") {
+        const chatKey = String(p.chatKey);
+        const q = getOrInit(chatKey);
+        const item = q.items.find((i) => i.id === String(p.itemId));
+        if (item) {
+          item.text = String(p.text ?? "");
+        }
+        return { queue: structuredClone(q) } as TResult;
+      }
+      if (method === "daemon.queueClaim") {
+        const chatKey = String(p.chatKey);
+        const q = getOrInit(chatKey);
+        const head = q.items.find((i) => i.status === "pending") ?? null;
+        if (head) {
+          head.status = "dispatching";
+          head.dispatchTabId = Number(p.tabId);
+        }
+        const claimedAttachments = head ? backendBlobs.get(head.id) : undefined;
+        return {
+          item: head ? structuredClone(head) : null,
+          queue: structuredClone(q),
+          ...(claimedAttachments ? { claimedAttachments: structuredClone(claimedAttachments) } : {}),
+        } as TResult;
+      }
+      if (method === "daemon.queue.getAttachments") {
+        const atts = backendBlobs.get(String(p.itemId)) ?? [];
+        return { attachments: structuredClone(atts) } as TResult;
+      }
+      if (method === "daemon.queueAck") {
+        const chatKey = String(p.chatKey);
+        const q = getOrInit(chatKey);
+        q.items = q.items.filter((i) => i.id !== String(p.itemId));
+        backendBlobs.delete(String(p.itemId));
+        return { queue: structuredClone(q) } as TResult;
+      }
+      if (method === "daemon.queueMigrate") {
+        const toChatKey = String(p.toChatKey);
+        return { migrated: false, queue: structuredClone(getOrInit(toChatKey)) } as TResult;
+      }
+      if (method === "daemon.queueRollback") {
+        const chatKey = String(p.chatKey);
+        const q = getOrInit(chatKey);
+        const item = q.items.find((i) => i.id === String(p.itemId));
+        if (item) {
+          item.status = "pending";
+          delete item.dispatchTabId;
+        }
+        if (p.pause) {
+          q.paused = true;
+          if (typeof p.pauseReason === "string") q.pauseReason = p.pauseReason;
+        }
+        return { queue: structuredClone(q) } as TResult;
+      }
+      throw new Error(`Unexpected RPC method: ${method}`);
+    },
+  };
+
+  let seq = 1;
+  const store = new MessageQueueStore({
+    storage,
+    backend,
+    now: () => 5000,
+    generateId: () => `att-${seq++}`,
+  });
+
+  const sampleAtt: EncodedAttachment = {
+    name: "screenshot.png",
+    mimeType: "image/png",
+    base64: "iVBORw0KGgo=",
+    sizeBytes: 8,
+  };
+
+  // 1. Offline pure-attachment enqueue + empty-text edit allowed
+  const offEnq = await store.enqueue("chat_att", "", [sampleAtt]);
+  assertEqual(offEnq.item.text, "", "pure-attachment enqueue allows empty text");
+  assertEqual(offEnq.item.attachments?.length, 1, "attachment metadata stored");
+  const offAtts = await store.getAttachments("chat_att", offEnq.item.id);
+  assertEqual(offAtts[0]?.base64, sampleAtt.base64, "offline getAttachments returns buffered attachment");
+
+  const offEdited = await store.edit("chat_att", offEnq.item.id, "   ");
+  assertTrue(offEdited.edited, "empty-text edit allowed when item has attachments");
+
+  // 2. Offline attachment buffer cap enforced cleanly
+  let threwOverCap = false;
+  try {
+    await store.enqueue("chat_att", "too big", [
+      {
+        name: "huge.png",
+        mimeType: "image/png",
+        base64: "AAAA",
+        sizeBytes: OFFLINE_ATTACHMENT_BUFFER_MAX_BYTES + 1,
+      },
+    ]);
+  } catch {
+    threwOverCap = true;
+  }
+  assertTrue(threwOverCap, "offline buffer cap rejects oversized attachments");
+
+  // 3. Persistence across reload + syncWithBackend uploads buffered attachments & cleans buffer
+  const storeReloaded = new MessageQueueStore({
+    storage,
+    backend,
+    now: () => 5100,
+    generateId: () => `att-${seq++}`,
+  });
+  await storeReloaded.init();
+  const reloadedOffAtts = await storeReloaded.getAttachments("chat_att", offEnq.item.id);
+  assertEqual(reloadedOffAtts[0]?.name, "screenshot.png", "offline attachment persisted across reload");
+
+  connected = true;
+  await storeReloaded.syncWithBackend();
+  const storedBufAfterSync = storage.data[MESSAGE_QUEUE_OFFLINE_ATTACHMENTS_KEY] as Record<string, unknown>;
+  assertEqual(Object.keys(storedBufAfterSync).length, 0, "offline attachment buffer cleared after sync");
+
+  const onlineAtts = await storeReloaded.getAttachments("chat_att", offEnq.item.id);
+  assertEqual(onlineAtts[0]?.base64, sampleAtt.base64, "online getAttachments fetches via RPC");
+
+  // 4. Online empty-text edit allowed
+  const onlineEdited = await storeReloaded.edit("chat_att", offEnq.item.id, "");
+  assertTrue(onlineEdited.edited, "online empty-text edit allowed with attachments");
+
+  // 5. Coordinator forwards attachments and pauses on blockedByDraftAttachments
+  let tabState: TurnStateType = TurnState.IDLE;
+  const sentMessages: Array<{ prompt: string; attachments?: EncodedAttachment[] }> = [];
+  let dispatchResponse: {
+    ok: boolean;
+    busy?: boolean;
+    blockedByDraftAttachments?: boolean;
+    error?: string;
+  } = {
+    ok: false,
+    blockedByDraftAttachments: true,
+    error: "Draft has unsent attachments",
+  };
+
+  const coordinator = new QueueDrainCoordinator({
+    queueStore: storeReloaded,
+    getTabState: () => tabState,
+    setTabState: (_tabId, s) => {
+      tabState = s;
+    },
+    getTabChatId: () => "chat_att",
+    hasTabDrifted: () => false,
+    isMcpBusy: () => false,
+    sendDispatchPrompt: async (_tabId, msg) => {
+      sentMessages.push({ prompt: msg.prompt, attachments: msg.attachments });
+      return dispatchResponse;
+    },
+    broadcastQueueUpdated: () => {},
+  });
+
+  await coordinator.dispatchNextNow(20, "chat_att");
+  assertEqual(sentMessages.length, 1, "coordinator dispatched queued item");
+  assertEqual(sentMessages[0]!.attachments?.length, 1, "coordinator forwarded claimedAttachments");
+  assertEqual(sentMessages[0]!.attachments?.[0]?.base64, sampleAtt.base64, "attachment payload forwarded intact");
+  const pausedAfterDraftBlock = await storeReloaded.getQueue("chat_att");
+  assertTrue(pausedAfterDraftBlock.paused, "blockedByDraftAttachments pauses queue");
+  assertEqual(
+    pausedAfterDraftBlock.pauseReason,
+    "Draft has unsent attachments",
+    "blockedByDraftAttachments sets pauseReason",
+  );
+  assertEqual(tabState, TurnState.IDLE, "tab state reverted to IDLE");
+
+  // Unpause & dispatch successfully
+  await storeReloaded.setPaused("chat_att", false);
+  dispatchResponse = { ok: true };
+  await coordinator.dispatchNextNow(20, "chat_att");
+  const afterSuccess = await storeReloaded.getQueue("chat_att");
+  assertEqual(afterSuccess.items.length, 0, "item acked after successful attachment dispatch");
+
+  // Server-persisted attachment item MUST NOT dispatch without attachments when backend disconnects
+  connected = true;
+  const serverItem = await storeReloaded.enqueue("chat_att", "keep attachment", [sampleAtt]);
+  assertEqual(serverItem.item.attachments?.length, 1, "server-persisted item has attachment meta");
+  connected = false;
+  const offlineClaim = await storeReloaded.claimNextWithAttachments("chat_att", 20);
+  assertEqual(offlineClaim, null, "offline claim refuses to drop server-persisted attachments");
+  const pausedOffline = await storeReloaded.getQueue("chat_att");
+  assertTrue(pausedOffline.paused, "queue auto-paused while server attachment is unavailable offline");
+  assertTrue(Boolean(pausedOffline.pauseReason), "pause reason explains offline attachment guard");
+}
+
 async function run(): Promise<void> {
   await testFifoCrudAndMultilinePreservation();
   await testPersistenceAndColdStartCrashRecovery();
@@ -515,7 +772,8 @@ async function run(): Promise<void> {
   await testAtomicClaimAckRollbackAndMoveProtection();
   await testQueueDrainCoordinator();
   await testBackendAuthoritativeAndOfflineSync();
-  console.log("messageQueue.test.ts: all 6 test suites passed");
+  await testAttachmentsOfflineSyncAndCoordinator();
+  console.log("messageQueue.test.ts: all 7 test suites passed");
 }
 
 run().catch((err) => {

@@ -333,6 +333,7 @@ function getListElement(harness: DomHarness): MockElement {
 
 function makeCallbacks(
   onEdit?: (itemId: string, text: string) => void,
+  overrides?: Partial<CastorQueueUiOptions>,
 ): CastorQueueUiOptions {
   return {
     onEnqueueFromInput: () => undefined,
@@ -343,6 +344,7 @@ function makeCallbacks(
     onClear: () => undefined,
     onSetPaused: () => undefined,
     onDispatchNext: () => undefined,
+    ...overrides,
   };
 }
 
@@ -532,12 +534,94 @@ function testUnmountAndCollapseChatSwitchReset(): void {
   }
 }
 
+function testAttachmentBadgeEditRefillAndPill(): void {
+  const harness = installDomHarness();
+  let edited = null as { id: string; text: string } | null;
+  let refilled = null as { id: string; text: string; hasAttachments?: boolean } | null;
+  let enqueueClicked = 0;
+  const ui = new CastorQueueUi(
+    makeCallbacks(
+      (id, text) => {
+        edited = { id, text };
+      },
+      {
+        onRefill: (id, text, hasAttachments) => {
+          refilled = { id, text, hasAttachments };
+        },
+        onEnqueueFromInput: () => {
+          enqueueClicked += 1;
+        },
+      },
+    ),
+  );
+  try {
+    ui.mount();
+    ui.setPageState({ isBusy: true, hasDraft: true });
+    const host = harness.document.getElementById("castor-queue-ui-host")!;
+    const pill = host.shadowRoot!.querySelector(".enqueue-pill");
+    assertTrue(pill !== null, "Enqueue pill renders when busy with draft/attachments");
+    pill!.click();
+    assertEqual(enqueueClicked, 1, "Clicking enqueue pill invokes onEnqueueFromInput");
+
+    const items: QueuedMessageItem[] = [
+      {
+        id: "att-1",
+        text: "",
+        attachments: [
+          { id: "f1", name: "shot.png", mimeType: "image/png", sizeBytes: 120 },
+          { id: "f2", name: "shot2.png", mimeType: "image/png", sizeBytes: 240 },
+        ],
+        createdAt: 1000,
+        status: "pending",
+      },
+      {
+        id: "txt-1",
+        text: "text only",
+        createdAt: 1001,
+        status: "pending",
+      },
+    ];
+    ui.setQueue(makeQueue(items));
+
+    const list = getListElement(harness);
+    const attBadge = list.querySelector(".att-badge");
+    assertEqual(attBadge?.textContent, "🖼 2", "Renders image attachment badge");
+    assertEqual(attBadge?.title, "shot.png, shot2.png", "Badge title lists filenames");
+    const preview = list.querySelector(".preview");
+    assertTrue(
+      Boolean(preview?.textContent?.includes("[2 个附件] shot.png")),
+      "Pure-attachment item renders placeholder summary",
+    );
+
+    const refillBtns = list.querySelectorAll("button").filter((b) => b.textContent === "回填");
+    refillBtns[0]!.click();
+    assertEqual(refilled?.id, "att-1", "Refill passes itemId");
+    assertEqual(refilled?.hasAttachments, true, "Refill passes hasAttachments=true for attachment item");
+    refillBtns[1]!.click();
+    assertEqual(refilled?.hasAttachments, false, "Refill passes hasAttachments=false for text-only item");
+
+    // Inline edit of attachment item allows saving empty text
+    const editBtns = list.querySelectorAll("button").filter((b) => b.textContent === "编辑");
+    editBtns[0]!.click();
+    const textarea = getListElement(harness).querySelector(".edit-input")!;
+    textarea.value = "   ";
+    textarea.dispatchInput();
+    const saveBtn = getListElement(harness).querySelectorAll("button").find((b) => b.textContent === "保存")!;
+    saveBtn.click();
+    assertTrue(edited !== null && edited.text === "", "Saves empty text when item has attachments");
+  } finally {
+    ui.unmount();
+    harness.restore();
+  }
+}
+
 function run(): void {
   testAutoScrollOnNewItemEvenWhenScrolledUp();
   testNonAddingRerendersPreserveScrollTopWhenScrolledUp();
   testNearBottomStaysPinnedOnRerender();
   testItemRemovalPreservesScrollTopWhenScrolledUp();
   testUnmountAndCollapseChatSwitchReset();
+  testAttachmentBadgeEditRefillAndPill();
   console.log("[queueUi.test] PASS");
 }
 

@@ -7,7 +7,13 @@
 import { isGeminiChatRoute, parseGeminiUrl, type RiskGuardSnapshot } from "@castor/shared";
 import { queryProbe } from "../dom/selectors.js";
 import type { ChatQueueSnapshot, QueuedMessageItem } from "../shared/messages.js";
-import { computeQueueListScrollDecision, formatQueuePreview, getQueueStatusHint } from "./queueLogic.js";
+import {
+  canSaveEditedQueueItem,
+  computeQueueListScrollDecision,
+  formatQueueAttachmentBadge,
+  formatQueueItemDisplayText,
+  getQueueStatusHint,
+} from "./queueLogic.js";
 import { buildRiskGuardBanner, formatRiskGuardBannerText, isRiskGuardBannerVisible } from "./riskGuardUi.js";
 
 export interface CastorQueueUiOptions {
@@ -15,7 +21,7 @@ export interface CastorQueueUiOptions {
   onRemove: (itemId: string) => void;
   onMove: (itemId: string, direction: "up" | "down") => void;
   onEdit: (itemId: string, text: string) => void;
-  onRefill: (itemId: string, text: string) => void;
+  onRefill: (itemId: string, text: string, hasAttachments?: boolean) => void;
   onClear: () => void;
   onSetPaused: (paused: boolean) => void;
   onDispatchNext: () => void;
@@ -54,6 +60,7 @@ const QUEUE_STYLES = `
 .item:hover { background: var(--c-item-hover); }
 .item.editing { flex-direction: column; align-items: stretch; }
 .badge { flex-shrink: 0; padding: 2px 6px; border-radius: 6px; font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums; background: var(--c-btn); color: var(--c-muted); }
+.att-badge { flex-shrink: 0; padding: 2px 6px; border-radius: 6px; font-size: 10.5px; font-weight: 500; background: var(--c-accent-bg); color: var(--c-accent); }
 .preview { flex: 1; min-width: 0; font-size: 12px; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
 .item-status { flex-shrink: 0; padding: 2px 7px; border-radius: 9999px; font-size: 10.5px; font-weight: 500; background: var(--c-btn); color: var(--c-muted); }
 .item-status.sending { background: var(--c-accent-bg); color: var(--c-accent); }
@@ -421,19 +428,27 @@ export class CastorQueueUi {
     const row = makeEl("div", "item");
     const isDispatching = item.status === "dispatching";
     const badge = makeEl("span", "badge", `#${index + 1}`);
-    const preview = makeEl("span", "preview", formatQueuePreview(item.text, 240));
-    preview.title = item.text;
+    const attBadge = formatQueueAttachmentBadge(item.attachments);
+    const preview = makeEl("span", "preview", formatQueueItemDisplayText(item, 240));
+    preview.title = item.text.trim() || attBadge?.title || "";
     const statusPill = makeEl("span", isDispatching ? "item-status sending" : "item-status", isDispatching ? "发送中" : "等待中");
     const prevIsDispatching = index > 0 && this.queue.items[index - 1]?.status === "dispatching";
+    const hasAttachments = Boolean(item.attachments && item.attachments.length > 0);
     const actions = makeEl("div", "item-actions");
     actions.append(
       this.makeButton("↑", "btn icon-btn", () => this.options.onMove(item.id, "up"), isDispatching || index === 0 || prevIsDispatching, "上移"),
       this.makeButton("↓", "btn icon-btn", () => this.options.onMove(item.id, "down"), isDispatching || index === total - 1, "下移"),
       this.makeButton("编辑", "btn icon-btn", () => { this.editingItemId = item.id; this.editingDraft = item.text; this.render(); }, isDispatching),
-      this.makeButton("回填", "btn icon-btn", () => this.options.onRefill(item.id, item.text), isDispatching, "回填到输入框并从队列移除"),
+      this.makeButton("回填", "btn icon-btn", () => this.options.onRefill(item.id, item.text, hasAttachments), isDispatching, "回填到输入框并从队列移除"),
       this.makeButton("×", "btn icon-btn btn-danger", () => this.options.onRemove(item.id), isDispatching, "删除"),
     );
-    row.append(badge, preview, statusPill, actions);
+    if (attBadge) {
+      const attEl = makeEl("span", "att-badge", attBadge.label);
+      attEl.title = attBadge.title;
+      row.append(badge, attEl, preview, statusPill, actions);
+    } else {
+      row.append(badge, preview, statusPill, actions);
+    }
     return row;
   }
 
@@ -441,6 +456,7 @@ export class CastorQueueUi {
     const row = makeEl("div", "item editing");
     const textarea = makeEl("textarea", "edit-input");
     textarea.value = this.editingDraft;
+    if (item.attachments?.length) textarea.placeholder = "输入补充说明（留空将仅发送附件）";
     textarea.addEventListener("input", () => { this.editingDraft = textarea.value; });
     textarea.addEventListener("keydown", (event) => {
       event.stopPropagation();
@@ -461,8 +477,9 @@ export class CastorQueueUi {
   }
 
   private commitInlineEdit(itemId: string): void {
+    const item = this.queue.items.find((i) => i.id === itemId);
     const trimmed = this.editingDraft.trim();
-    if (!trimmed) return;
+    if (!canSaveEditedQueueItem(trimmed, item?.attachments)) return;
     this.editingItemId = null;
     this.editingDraft = "";
     this.options.onEdit(itemId, trimmed);

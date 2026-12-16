@@ -1,4 +1,8 @@
-import { TurnState, type TurnState as TurnStateType } from "@castor/shared";
+import {
+  TurnState,
+  type EncodedAttachment,
+  type TurnState as TurnStateType,
+} from "@castor/shared";
 import type {
   ChatQueueSnapshot,
   SendPromptContentResponse,
@@ -27,6 +31,7 @@ export interface QueueCoordinatorDeps {
     message: {
       type: "castor:dispatchQueuedPrompt";
       prompt: string;
+      attachments?: EncodedAttachment[];
       itemId: string;
       chatKey: string;
     },
@@ -175,10 +180,18 @@ export class QueueDrainCoordinator {
       }
 
       const chatKey = resolveQueueChatKey(tabId, resolvedChatId);
-      const claimed = await this.deps.queueStore.claimNext(chatKey, tabId);
+      const claimed = await this.deps.queueStore.claimNextWithAttachments(
+        chatKey,
+        tabId,
+      );
       if (!claimed) {
+        const current = await this.deps.queueStore.getQueue(chatKey);
+        if (current.paused && current.pauseReason) {
+          this.deps.broadcastQueueUpdated(current, tabId);
+        }
         return;
       }
+      const { item: claimedItem, claimedAttachments } = claimed;
 
       // Reserve tab state immediately before async content script dispatch.
       this.deps.setTabState(tabId, TurnState.DISPATCHING);
@@ -190,8 +203,11 @@ export class QueueDrainCoordinator {
       try {
         resp = await this.deps.sendDispatchPrompt(tabId, {
           type: "castor:dispatchQueuedPrompt",
-          prompt: claimed.text,
-          itemId: claimed.id,
+          prompt: claimedItem.text,
+          ...(claimedAttachments && claimedAttachments.length > 0
+            ? { attachments: claimedAttachments }
+            : {}),
+          itemId: claimedItem.id,
           chatKey,
         });
       } catch (err) {
@@ -201,7 +217,7 @@ export class QueueDrainCoordinator {
       if (resp?.ok) {
         const updated = await this.deps.queueStore.ackDispatched(
           chatKey,
-          claimed.id,
+          claimedItem.id,
         );
         this.deps.broadcastQueueUpdated(updated, tabId);
         return;
@@ -211,21 +227,23 @@ export class QueueDrainCoordinator {
         this.deps.setTabState(tabId, TurnState.IDLE);
       }
 
-      if (resp?.busy) {
+      if (resp?.busy && !resp?.blockedByDraftAttachments) {
         const updated = await this.deps.queueStore.rollbackDispatched(
           chatKey,
-          claimed.id,
+          claimedItem.id,
           { pause: false },
         );
         this.deps.broadcastQueueUpdated(updated, tabId);
         return;
       }
 
-      const pauseReason =
-        resp?.error || dispatchError || "消息发送失败，队列已自动暂停";
+      const pauseReason = resp?.blockedByDraftAttachments
+        ? resp.error ||
+          "当前输入框存在未发送附件，为防止混发已暂停队列，请先发送或清空输入框附件后继续"
+        : resp?.error || dispatchError || "消息发送失败，队列已自动暂停";
       const updated = await this.deps.queueStore.rollbackDispatched(
         chatKey,
-        claimed.id,
+        claimedItem.id,
         { pause: true, pauseReason },
       );
       this.deps.broadcastQueueUpdated(updated, tabId);

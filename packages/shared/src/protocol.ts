@@ -119,6 +119,7 @@ export const RpcMethodSchema = z.enum([
   "daemon.queueClaim",
   "daemon.queueAck",
   "daemon.queueRollback",
+  "daemon.queue.getAttachments",
 ]);
 export type RpcMethod = z.infer<typeof RpcMethodSchema>;
 
@@ -614,14 +615,35 @@ export type DaemonReportAutoApprovalResult = z.infer<
 export const QueuedMessageStatusSchema = z.enum(["pending", "dispatching"]);
 export type QueuedMessageStatus = z.infer<typeof QueuedMessageStatusSchema>;
 
-export const QueuedMessageItemSchema = z.object({
+export const QueuedAttachmentMetaSchema = z.object({
   id: z.string().min(1),
-  text: z.string().min(1),
-  createdAt: z.number(),
-  status: QueuedMessageStatusSchema,
-  dispatchTabId: z.number().int().optional(),
-  dispatchStartedAt: z.number().optional(),
+  name: z.string().min(1).max(255),
+  mimeType: z.string().min(1).max(128),
+  sizeBytes: z.number().int().positive(),
 });
+export type QueuedAttachmentMeta = z.infer<typeof QueuedAttachmentMetaSchema>;
+
+export const QueuedMessageItemSchema = z
+  .object({
+    id: z.string().min(1),
+    text: z.string(),
+    attachments: z
+      .array(QueuedAttachmentMetaSchema)
+      .max(MAX_ATTACHMENT_COUNT)
+      .optional(),
+    createdAt: z.number(),
+    status: QueuedMessageStatusSchema,
+    dispatchTabId: z.number().int().optional(),
+    dispatchStartedAt: z.number().optional(),
+  })
+  .refine(
+    (val) =>
+      val.text.trim().length > 0 ||
+      (val.attachments !== undefined && val.attachments.length > 0),
+    {
+      message: "Queued message must contain non-empty text or attachments",
+    },
+  );
 export type QueuedMessageItem = z.infer<typeof QueuedMessageItemSchema>;
 
 export const ChatQueueStateSchema = z.object({
@@ -655,12 +677,43 @@ export type DaemonQueueSnapshotResult = z.infer<
   typeof DaemonQueueSnapshotResultSchema
 >;
 
-export const DaemonQueueEnqueueParamsSchema = z.object({
-  chatKey: z.string().min(1),
-  text: z.string().min(1),
-  id: z.string().min(1).optional(),
-  createdAt: z.number().optional(),
-});
+export const DaemonQueueEnqueueParamsSchema = z
+  .object({
+    chatKey: z.string().min(1),
+    text: z.string(),
+    attachments: z
+      .array(EncodedAttachmentSchema)
+      .max(MAX_ATTACHMENT_COUNT)
+      .optional(),
+    id: z.string().min(1).optional(),
+    createdAt: z.number().optional(),
+  })
+  .superRefine((val, ctx) => {
+    const hasText = val.text.trim().length > 0;
+    const attachments = val.attachments ?? [];
+    if (!hasText && attachments.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Queued message must contain non-empty text or attachments",
+      });
+    }
+    let totalBytes = 0;
+    for (const att of attachments) {
+      if (att.sizeBytes > MAX_ATTACHMENT_FILE_BYTES) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Attachment "${att.name}" exceeds max file size (${MAX_ATTACHMENT_FILE_BYTES} bytes)`,
+        });
+      }
+      totalBytes += att.sizeBytes;
+    }
+    if (totalBytes > MAX_ATTACHMENTS_TOTAL_BYTES) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Total attachments size exceeds limit (${MAX_ATTACHMENTS_TOTAL_BYTES} bytes)`,
+      });
+    }
+  });
 export type DaemonQueueEnqueueParams = z.infer<
   typeof DaemonQueueEnqueueParamsSchema
 >;
@@ -689,7 +742,7 @@ export const DaemonQueueMutateParamsSchema = z.discriminatedUnion("action", [
     chatKey: z.string().min(1),
     action: z.literal("edit"),
     itemId: z.string().min(1),
-    text: z.string().min(1),
+    text: z.string(),
   }),
   z.object({
     chatKey: z.string().min(1),
@@ -733,9 +786,28 @@ export type DaemonQueueClaimParams = z.infer<
 export const DaemonQueueClaimResultSchema = z.object({
   item: QueuedMessageItemSchema.nullable(),
   queue: ChatQueueStateSchema,
+  claimedAttachments: z
+    .array(EncodedAttachmentSchema)
+    .max(MAX_ATTACHMENT_COUNT)
+    .optional(),
 });
 export type DaemonQueueClaimResult = z.infer<
   typeof DaemonQueueClaimResultSchema
+>;
+
+export const DaemonQueueGetAttachmentsParamsSchema = z.object({
+  chatKey: z.string().min(1),
+  itemId: z.string().min(1),
+});
+export type DaemonQueueGetAttachmentsParams = z.infer<
+  typeof DaemonQueueGetAttachmentsParamsSchema
+>;
+
+export const DaemonQueueGetAttachmentsResultSchema = z.object({
+  attachments: z.array(EncodedAttachmentSchema).max(MAX_ATTACHMENT_COUNT),
+});
+export type DaemonQueueGetAttachmentsResult = z.infer<
+  typeof DaemonQueueGetAttachmentsResultSchema
 >;
 
 export const DaemonQueueAckParamsSchema = z.object({

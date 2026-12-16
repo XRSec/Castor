@@ -1,7 +1,10 @@
 import type { ChatQueueSnapshot } from "../shared/messages.js";
 import {
+  canSaveEditedQueueItem,
   computeQueueListScrollDecision,
   doesQueueUpdateMatchPage,
+  formatQueueAttachmentBadge,
+  formatQueueItemDisplayText,
   formatQueuePreview,
   getQueueStatusHint,
   shouldInterceptEnterToEnqueue,
@@ -122,6 +125,73 @@ function testShouldInterceptEnterToEnqueue(): void {
     shouldInterceptEnterToEnqueue(makeEnterInput({ editorText: "   \n\t  " })),
     false,
     "Whitespace-only editor must NOT intercept Enter",
+  );
+  assertEqual(
+    shouldInterceptEnterToEnqueue(
+      makeEnterInput({ editorText: "", hasComposerAttachments: true }),
+    ),
+    true,
+    "Empty editor WITH composer attachments should intercept Enter while busy",
+  );
+  assertEqual(
+    shouldInterceptEnterToEnqueue(
+      makeEnterInput({ editorText: "   ", hasComposerAttachments: false }),
+    ),
+    false,
+    "Empty editor without composer attachments must NOT intercept Enter",
+  );
+}
+
+function testAttachmentHelpers(): void {
+  assertEqual(
+    formatQueueAttachmentBadge(undefined),
+    null,
+    "No attachments returns null badge",
+  );
+  const imgBadge = formatQueueAttachmentBadge([
+    { id: "a1", name: "a.png", mimeType: "image/png", sizeBytes: 10 },
+    { id: "a2", name: "b.jpg", mimeType: "image/jpeg", sizeBytes: 20 },
+  ]);
+  assertEqual(imgBadge?.label, "🖼 2", "All-image attachments use image badge");
+  assertEqual(imgBadge?.title, "a.png, b.jpg", "Badge title lists filenames");
+
+  const mixedBadge = formatQueueAttachmentBadge([
+    { id: "a1", name: "a.png", mimeType: "image/png", sizeBytes: 10 },
+    { id: "a2", name: "doc.pdf", mimeType: "application/pdf", sizeBytes: 20 },
+  ]);
+  assertEqual(mixedBadge?.label, "📎 2", "Mixed/non-image attachments use clip badge");
+
+  const pureAttDisplay = formatQueueItemDisplayText(
+    {
+      text: "   ",
+      attachments: [
+        { id: "a1", name: "image.png", mimeType: "image/png", sizeBytes: 10 },
+        { id: "a2", name: "spec.pdf", mimeType: "application/pdf", sizeBytes: 20 },
+      ],
+    },
+    30,
+  );
+  assertTrue(
+    pureAttDisplay.startsWith("[2 个附件] image.png"),
+    "Pure-attachment display formats attachment count and names",
+  );
+
+  assertEqual(
+    canSaveEditedQueueItem("   ", undefined),
+    false,
+    "Cannot save empty text without attachments",
+  );
+  assertEqual(
+    canSaveEditedQueueItem("   ", [
+      { id: "a1", name: "image.png", mimeType: "image/png", sizeBytes: 10 },
+    ]),
+    true,
+    "Can save empty text when item has attachments",
+  );
+  assertEqual(
+    canSaveEditedQueueItem("hello", undefined),
+    true,
+    "Can save non-empty text without attachments",
   );
 }
 
@@ -410,6 +480,7 @@ function testComputeQueueListScrollDecision(): void {
 
 function run(): void {
   testShouldInterceptEnterToEnqueue();
+  testAttachmentHelpers();
   testFormatQueuePreview();
   testGetQueueStatusHint();
   testDoesQueueUpdateMatchPage();

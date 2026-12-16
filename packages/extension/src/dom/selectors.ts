@@ -23,6 +23,7 @@ export type ProbeName =
   | "backToBottomButton"
   | "fileInput"
   | "attachmentDropZone"
+  | "attachmentPreviewContainer"
   | "attachmentChip"
   | "modelSwitcherButton"
   | "modelSwitcherMenuOption";
@@ -210,6 +211,9 @@ export const PROBE_SELECTORS: Record<ProbeName, readonly string[]> = {
     'button[aria-label*="滚到底部" i]',
   ],
   fileInput: [
+    'images-files-uploader input[type="file"].hidden-file-input',
+    'images-files-uploader input[type="file"]',
+    'uploader:not(drive-uploader) input[type="file"]',
     'uploader input[type="file"]',
     'input-area-v2 input[type="file"]',
     'input[type="file"]',
@@ -220,6 +224,11 @@ export const PROBE_SELECTORS: Record<ProbeName, readonly string[]> = {
     "input-container",
     ".text-input-field",
     "rich-textarea",
+  ],
+  attachmentPreviewContainer: [
+    "uploader-file-preview-container",
+    ".file-preview-container-wrapper",
+    "input-area-v2 uploader",
   ],
   attachmentChip: [
     "uploader-file-preview",

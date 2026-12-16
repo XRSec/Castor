@@ -12,6 +12,7 @@ import {
   DaemonQueueAckParamsSchema,
   DaemonQueueClaimParamsSchema,
   DaemonQueueEnqueueParamsSchema,
+  DaemonQueueGetAttachmentsParamsSchema,
   DaemonQueueGetParamsSchema,
   DaemonQueueMigrateParamsSchema,
   DaemonQueueMutateParamsSchema,
@@ -192,7 +193,11 @@ export class CastorDaemon {
     this.config = config;
     this.policyEngine = policyEngine;
     this.chatHistory = new ChatHistoryStore(config.historyPath);
-    this.queueStore = new QueueStore(config.queuePath);
+    this.queueStore = new QueueStore(config.queuePath, {
+      ...(config.queueBlobDir !== undefined
+        ? { blobDir: config.queueBlobDir }
+        : {}),
+    });
     this.turnSnapshotStore = new TurnSnapshotStore(config.snapshotPath);
     this.actualPort = config.wsPort;
     this.hydrateTurnSnapshots();
@@ -730,6 +735,23 @@ export class CastorDaemon {
           const params = DaemonQueueRollbackParamsSchema.parse(req.params);
           const queue = this.queueStore.rollbackDispatched(params);
           sendOk({ queue });
+          return;
+        }
+
+        case "daemon.queue.getAttachments": {
+          if (record.role !== "extension") {
+            sendError(
+              "UNAUTHORIZED",
+              "Only extension clients may call daemon.queue.getAttachments",
+            );
+            return;
+          }
+          const params = DaemonQueueGetAttachmentsParamsSchema.parse(req.params);
+          const attachments = this.queueStore.getAttachments(
+            params.chatKey,
+            params.itemId,
+          );
+          sendOk({ attachments });
           return;
         }
 

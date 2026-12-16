@@ -1,10 +1,11 @@
 /**
  * Purpose: Pure, DOM-free helper functions for busy-time prompt queue interception, preview formatting, status hints, and chat key matching.
  * Context: Used by the isolated content script and Shadow DOM queue UI to keep keyboard and queue matching logic unit-testable.
- * Exports/Usage: Exports `shouldInterceptEnterToEnqueue`, `formatQueuePreview`, `getQueueStatusHint`, `doesQueueUpdateMatchPage`, and `computeQueueListScrollDecision`.
- * Prerequisites: Consumes `ChatQueueSnapshot` from `../shared/messages.js`; no DOM or browser globals required.
+ * Exports/Usage: Exports `shouldInterceptEnterToEnqueue`, `formatQueuePreview`, `formatQueueAttachmentBadge`, `formatQueueItemDisplayText`, `canSaveEditedQueueItem`, `getQueueStatusHint`, `doesQueueUpdateMatchPage`, and `computeQueueListScrollDecision`.
+ * Prerequisites: Consumes `QueuedAttachmentMeta` from `@castor/shared` and `ChatQueueSnapshot` / `QueuedMessageItem` from `../shared/messages.js`; no DOM or browser globals required.
  */
-import type { ChatQueueSnapshot } from "../shared/messages.js";
+import type { QueuedAttachmentMeta } from "@castor/shared";
+import type { ChatQueueSnapshot, QueuedMessageItem } from "../shared/messages.js";
 
 export interface EnterEnqueueInput {
   key: string;
@@ -17,6 +18,7 @@ export interface EnterEnqueueInput {
   isBusy: boolean;
   isInInputEditor: boolean;
   editorText: string;
+  hasComposerAttachments?: boolean;
 }
 
 export function shouldInterceptEnterToEnqueue(input: EnterEnqueueInput): boolean {
@@ -32,7 +34,49 @@ export function shouldInterceptEnterToEnqueue(input: EnterEnqueueInput): boolean
   if (!input.isBusy || !input.isInInputEditor) {
     return false;
   }
-  return input.editorText.trim().length > 0;
+  return input.editorText.trim().length > 0 || Boolean(input.hasComposerAttachments);
+}
+
+export interface QueueAttachmentBadgeInfo {
+  label: string;
+  title: string;
+}
+
+export function formatQueueAttachmentBadge(
+  attachments?: readonly QueuedAttachmentMeta[],
+): QueueAttachmentBadgeInfo | null {
+  if (!attachments || attachments.length === 0) {
+    return null;
+  }
+  const allImages = attachments.every((att) =>
+    att.mimeType.toLowerCase().startsWith("image/"),
+  );
+  const icon = allImages ? "🖼" : "📎";
+  return {
+    label: `${icon} ${attachments.length}`,
+    title: attachments.map((att) => att.name).join(", "),
+  };
+}
+
+export function formatQueueItemDisplayText(
+  item: Pick<QueuedMessageItem, "text" | "attachments">,
+  maxLength = 240,
+): string {
+  if (item.text.trim().length > 0) {
+    return formatQueuePreview(item.text, maxLength);
+  }
+  if (item.attachments && item.attachments.length > 0) {
+    const names = item.attachments.map((att) => att.name).join(", ");
+    return formatQueuePreview(`[${item.attachments.length} 个附件] ${names}`, maxLength);
+  }
+  return "";
+}
+
+export function canSaveEditedQueueItem(
+  text: string,
+  attachments?: readonly QueuedAttachmentMeta[],
+): boolean {
+  return text.trim().length > 0 || Boolean(attachments && attachments.length > 0);
 }
 
 export function formatQueuePreview(text: string, maxLength = 72): string {

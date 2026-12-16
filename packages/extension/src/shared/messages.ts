@@ -5,6 +5,7 @@ import type {
   DaemonReportAutoApprovalResult,
   DebugDumpDomResult,
   EncodedAttachment,
+  QueuedAttachmentMeta,
   RiskGuardSnapshot,
   SessionObservedReason,
   TurnSnapshot,
@@ -89,6 +90,7 @@ export type QueuedMessageStatus = "pending" | "dispatching";
 export interface QueuedMessageItem {
   id: string;
   text: string;
+  attachments?: QueuedAttachmentMeta[];
   createdAt: number;
   status: QueuedMessageStatus;
   dispatchTabId?: number;
@@ -114,6 +116,7 @@ export type BgToContentMessage =
   | {
       type: "castor:dispatchQueuedPrompt";
       prompt: string;
+      attachments?: EncodedAttachment[];
       itemId: string;
       chatKey: string;
     }
@@ -183,7 +186,17 @@ export type ContentToBgMessage =
       timestamp: number;
     }
   | { type: "castor:queueGet"; chatId?: string }
-  | { type: "castor:queueEnqueue"; chatId?: string; text: string }
+  | {
+      type: "castor:queueEnqueue";
+      chatId?: string;
+      text: string;
+      attachments?: EncodedAttachment[];
+    }
+  | {
+      type: "castor:queueGetAttachments";
+      chatId?: string;
+      itemId: string;
+    }
   | { type: "castor:queueRemove"; chatId?: string; itemId: string }
   | {
       type: "castor:queueMove";
@@ -213,6 +226,7 @@ export interface SendPromptContentResponse {
   ok: boolean;
   error?: string;
   busy?: boolean;
+  blockedByDraftAttachments?: boolean;
   activeModel?: string;
   modelSwitched?: boolean;
   attachedCount?: number;
@@ -222,6 +236,12 @@ export interface QueueActionResponse {
   ok: boolean;
   queue: ChatQueueSnapshot;
   item?: QueuedMessageItem;
+  error?: string;
+}
+
+export interface QueueAttachmentsResponse {
+  ok: boolean;
+  attachments?: EncodedAttachment[];
   error?: string;
 }
 
@@ -242,6 +262,7 @@ export interface TrustedClickResponse {
 
 export interface DraftStatusContentResponse {
   draftLength: number;
+  attachmentCount: number;
   isBusy: boolean;
 }
 

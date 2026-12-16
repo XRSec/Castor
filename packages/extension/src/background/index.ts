@@ -33,6 +33,7 @@ import type {
   ExtractMarkdownContentResponse,
   OpenChatsResponse,
   QueueActionResponse,
+  QueueAttachmentsResponse,
   RiskGuardStateResponse,
   ScrapeChatsContentResponse,
   ScrapeSidebarTopResponse,
@@ -653,6 +654,7 @@ async function handleInspectTurn(
       if (
         draftStatus &&
         draftStatus.draftLength === 0 &&
+        (draftStatus.attachmentCount ?? 0) === 0 &&
         !draftStatus.isBusy &&
         tabPool.isTabIdle(resolved.tabId) &&
         !messageQueue.hasProtectedQueue(resolved.tabId, params.chatId)
@@ -1131,6 +1133,7 @@ async function handleSidebarSnapshot(
     if (
       draftStatus &&
       draftStatus.draftLength === 0 &&
+      (draftStatus.attachmentCount ?? 0) === 0 &&
       !draftStatus.isBusy &&
       tabPool.isTabIdle(openTabId) &&
       !messageQueue.hasProtectedQueue(openTabId, item.chatId)
@@ -1596,6 +1599,7 @@ chrome.runtime.onMessage.addListener(
             const { queue, item } = await messageQueue.enqueue(
               chatKey,
               message.text,
+              message.attachments,
             );
             broadcastQueueUpdated(queue, tabId);
             sendResponse({ ok: true, queue, item } satisfies QueueActionResponse);
@@ -1606,6 +1610,27 @@ chrome.runtime.onMessage.addListener(
               queue: { chatKey: "", items: [], paused: false, updatedAt: Date.now() },
               error: err instanceof Error ? err.message : String(err),
             } satisfies QueueActionResponse);
+          });
+        return true;
+      }
+
+      case "castor:queueGetAttachments": {
+        void resolveSenderQueueKey(tabId, message.chatId)
+          .then(async ({ chatKey }) => {
+            const attachments = await messageQueue.getAttachments(
+              chatKey,
+              message.itemId,
+            );
+            sendResponse({
+              ok: true,
+              attachments,
+            } satisfies QueueAttachmentsResponse);
+          })
+          .catch((err) => {
+            sendResponse({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            } satisfies QueueAttachmentsResponse);
           });
         return true;
       }

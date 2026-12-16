@@ -4,6 +4,13 @@ import { queryAllProbe, queryProbe } from "./selectors.js";
 const DEFAULT_CHIP_WAIT_MS = 2500;
 const CHIP_POLL_INTERVAL_MS = 80;
 
+const syntheticAttachmentEvents = new WeakSet<Event>();
+let injectingDepth = 0;
+
+export function isSyntheticAttachmentEvent(event: Event): boolean {
+  return injectingDepth > 0 || syntheticAttachmentEvents.has(event);
+}
+
 export interface InjectAttachmentsOptions {
   chipWaitMs?: number;
 }
@@ -114,8 +121,12 @@ function tryInjectViaFileInput(files: File[], dt: DataTransfer | null): boolean 
     }
   }
   try {
-    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
-    inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+    const inputEv = new Event("input", { bubbles: true });
+    const changeEv = new Event("change", { bubbles: true });
+    syntheticAttachmentEvents.add(inputEv);
+    syntheticAttachmentEvents.add(changeEv);
+    inputEl.dispatchEvent(inputEv);
+    inputEl.dispatchEvent(changeEv);
     return true;
   } catch {
     return false;
@@ -139,6 +150,7 @@ function dispatchSyntheticTransferEvent(
       ev = new Event(eventType, { bubbles: true, cancelable: true });
       Object.defineProperty(ev, propName, { value: dt ?? fallbackDt, configurable: true });
     }
+    syntheticAttachmentEvents.add(ev);
     const notCanceled = target.dispatchEvent(ev);
     return { dispatched: true, handled: ev.defaultPrevented || !notCanceled };
   } catch {
@@ -245,10 +257,15 @@ export async function injectAttachments(
   const beforeChipCount = queryAllProbe("attachmentChip", document).count;
 
   let strategy: "fileInput" | "dropPaste" | null = null;
-  if (tryInjectViaFileInput(files, dt)) {
-    strategy = "fileInput";
-  } else if (tryInjectViaDropZone(files, dt, beforeChipCount)) {
-    strategy = "dropPaste";
+  injectingDepth += 1;
+  try {
+    if (tryInjectViaFileInput(files, dt)) {
+      strategy = "fileInput";
+    } else if (tryInjectViaDropZone(files, dt, beforeChipCount)) {
+      strategy = "dropPaste";
+    }
+  } finally {
+    injectingDepth = Math.max(0, injectingDepth - 1);
   }
 
   if (!strategy) {

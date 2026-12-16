@@ -218,6 +218,7 @@ curl -s http://127.0.0.1:18961/health
 | `--policy <path>` | `CASTOR_POLICY_PATH` | `<repo>/policy.json` | 工具自动审批策略文件路径 |
 | `--history <path>` | `CASTOR_HISTORY_PATH` | `<policy 同目录>/.castor-chats.json` | 本地会话历史索引文件路径 |
 | `--queue-path <path>` | `CASTOR_QUEUE_PATH` | `<policy 同目录>/.castor-queues.json` | 后端权威持久化消息队列文件路径 |
+| `--queue-blob-dir <dir>` | `CASTOR_QUEUE_BLOB_DIR` | `<queuePath 同目录>/.castor-queue-blobs` | 队列消息附件二进制 Blob 存储目录 |
 | `--snapshot-path <path>` | `CASTOR_SNAPSHOT_PATH` | `<policy 同目录>/.castor-snapshots.json` | 终态快照持久化路径（最多 50 条、单条 200KB 截断，重启恢复） |
 | `--attachment-root <dir>` | `CASTOR_ATTACHMENT_ROOTS` | 未限制（仍拦截敏感文件） | 可选附件本地根目录白名单（多次传入或逗号/路径分隔） |
 | `--account <n>` | `CASTOR_ACCOUNT_INDEX` | 未设置 | 默认 Google 账号索引（对应 `/u/<n>` 路由） |
@@ -412,14 +413,14 @@ pnpm castor:cli reload-ext --delay 200
 
 在 Gemini Web 生成长回复期间，用户可以提前输入多条后续指令并按序排队自动发送：
 
-- **后端权威存储 + 离线双写**：
-  - `@castor/server` 的 `QueueStore` 将各会话队列持久化至 `<repo_root>/.castor-queues.json`（可通过 `--queue-path` / `CASTOR_QUEUE_PATH` 自定义），并通过 `daemon.queue*` RPC 与扩展同步。
-  - 扩展侧 `MessageQueueStore` 同时维护 `chrome.storage.local` 离线热缓存，Daemon 重连时自动无损合并，并在 Service Worker 冷启动崩溃恢复时自动将残留 `dispatching` 项回滚为 `pending` 并暂停防重复发送。
+- **后端权威存储 + 附件 Blob 分离 + 离线双写**：
+  - `@castor/server` 的 `QueueStore` 将各会话队列元数据持久化至 `<repo_root>/.castor-queues.json`（可通过 `--queue-path` / `CASTOR_QUEUE_PATH` 自定义），并将队列消息携带的图片/文件附件以二进制 Blob 形式原子落盘至同级 `.castor-queue-blobs/` 目录（可通过 `--queue-blob-dir` / `CASTOR_QUEUE_BLOB_DIR` 覆盖），在确认发送、删除、清空或冷启动加载时自动清理无引用孤儿 Blob；通过 `daemon.queue*` 与 `daemon.queue.getAttachments` RPC 与扩展同步。
+  - 扩展侧 `MessageQueueStore` 同时维护 `chrome.storage.local` 离线热缓存与离线附件缓冲（4MB 安全上限），Daemon 重连时自动无损合并上传，并在 Service Worker 冷启动崩溃恢复时自动将残留 `dispatching` 项（含附件元数据）回滚为 `pending` 并暂停防重复发送。
 - **Shadow DOM 输入框停靠 UI（`queueUi.ts`）**：
-  - 紧贴 Gemini 底部输入框上方渲染并随布局缩放自适应对齐，自动匹配浅/深色主题；页面空闲且队列为空、无忙碌草稿时完全隐藏。
-  - 忙碌状态下按 `Enter`（自动排除 `Shift/Ctrl/Meta/Alt+Enter` 与输入法组合态）或点击 `+ 加入队列` 即可入队；支持行内编辑、`↑`/`↓` 调序、回填至输入框、单条删除、暂停/继续、立即发送与清空；新增队列项时列表自动滚底，浏览历史条目时保留当前 `scrollTop`；支持 F5 刷新与标签页切换后即时恢复。
-- **静默自动派发与严格优先级**：
-  - 轮次稳定进入 `IDLE`（`350ms` settle）后由后台 `QueueDrainCoordinator` 静默派发队头消息（不抢焦点、不与在途 MCP `castor_chat` 冲突、发送后无损恢复输入框未发草稿）；遇 `ERROR` 自动暂停，遇 `NEEDS_HUMAN_APPROVAL` 静默等待。
+  - 紧贴 Gemini 底部输入框上方渲染并随布局缩放自适应对齐，自动匹配浅/深色主题；页面空闲且队列为空、无忙碌草稿/草稿附件时完全隐藏。
+  - 忙碌状态下按 `Enter`（自动排除 `Shift/Ctrl/Meta/Alt+Enter` 与输入法组合态）或点击 `+ 加入队列` 即可入队（支持纯文本或带图片/附件消息，最多 5 个、单文件 10MB、总计 20MB，允许纯附件空文本入队与编辑）；支持行内编辑、`↑`/`↓` 调序、回填至输入框（自动拉取并还原附件）、单条删除、暂停/继续、立即发送与清空；新增队列项时列表自动滚底，浏览历史条目时保留当前 `scrollTop`；支持 F5 刷新与标签页切换后即时恢复。
+- **静默自动派发、草稿附件防混发与严格优先级**：
+  - 轮次稳定进入 `IDLE`（`350ms` settle）后由后台 `QueueDrainCoordinator` 静默派发队头消息与附件（不抢焦点、不与在途 MCP `castor_chat` 冲突、发送后无损恢复输入框未发草稿）；若发送前检测到输入框草稿区已存在未发送附件（`blockedByDraftAttachments`），自动回滚并暂停队列防止混发；遇 `ERROR` 自动暂停，遇 `NEEDS_HUMAN_APPROVAL` 静默等待。
   - **自动 `"继续"` 严格优先于队列**：仅当当前轮次的所有自动 `"继续"` 全部结束并真正进入 `IDLE` 后，才会发送下一条排队消息。
 
 ---
@@ -435,7 +436,7 @@ pnpm castor:cli reload-ext --delay 200
   - 基线快照持久化于 `chrome.storage.session`（抵抗 MV3 Service Worker 重启）；冷启动首次同步仅建立基线并上报 `session_observed`，绝不批量误开历史会话。
   - 独立追踪 `Pinned` 与 `Recent` 两个分区（解除旧版 `index === 0` 限制，即使存在大量置顶会话也能识别最近区变化）：满足 `updatedAtMs` 严格递增、`isActive === true`、同分区排名上升、或基线后新会话出现在分区前 3 位任一条件即判定为变化；排名下降或仅切换置顶状态不会误触发。
 - **自动后台打开 + 陈旧页安全重载 + 四重防抖护栏**：
-  - **已打开空闲页**：满足无草稿、非忙碌、无保护消息队列时自动重载并发送 `cache_invalidated`（`reason: "sidebar_promoted"`）。
+  - **已打开空闲页**：满足无草稿、无草稿附件（`attachmentCount === 0`）、非忙碌、无保护消息队列时自动重载并发送 `cache_invalidated`（`reason: "sidebar_promoted"`）。
   - **未打开变化会话**：自动调用 `openBackgroundTabForChat` 在后台静默打开并上报 `session_observed`，并受四重护栏保护：
     1. **人工关闭抑制（5 分钟）**：用户手动关闭的会话 5 分钟内不再自动重开，除非出现严格更新的 `updatedAtMs` 或 `isActive === true`；
     2. **主动/阅后即焚关闭防反弹（2 分钟）**：由 Castor 主动关闭（如 `ephemeral` 或 GC）的会话 2 分钟内不反弹重开，除非有更晚的新更新；
