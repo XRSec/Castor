@@ -205,6 +205,9 @@ pnpm castor:cli chat "Hello Gemini" --timeout 90
 - **双源跨设备 / 未打开会话变化感知（SessionChangeWatcher）**：
   - **网络 + DOM 双源捕获**：在 MAIN 世界只读监听 `batchexecute` 侧边栏响应（提取 `updatedAtMs` / 分区元数据，无硬编码 `rpcid`，2MB 解析上限），结合 1200ms 防抖侧边栏 `MutationObserver` 与多标签页轮询哨兵（默认抓取前 30 条并识别置顶 `Pinned` / 最近 `Recent` 分区）。
   - **自动后台打开与陈旧页安全重载**：基于 `chrome.storage.session` 持久化分区基线（冷启动仅建基线不误开），同时识别置顶区与最近区的排名跃升、时间戳递增与活跃生成；已打开空闲且无草稿/无队列的陈旧页安全自动重载，未打开的远端变化会话自动在后台打开，并内置四重防抖护栏（人工关闭 5 分钟抑制、Castor 主动关闭 2 分钟防反弹、单会话 60 秒冷却、单周期最多自动打开 2 个）。
+- **后台导航节流与风控熔断器（Navigation Throttle & RiskGuard）**：
+  - **串行导航节流队列**：MCP 与后台同步标签页导航按单并发串行排队，相邻导航间隔 `2.5–4.5s` 随机抖动冷却（同键去重合并）；用户人工前台点击与已打开页切签直接旁路放行。
+  - **地域跳转 / 429 风控熔断与自愈**：侦测到 `HTTP 429`、登录/同意页跳转、人机验证（`/sorry`）、Gemini 地区不可用页或政策/帮助页跳转时自动触发熔断（`5m–15m` 指数退避，状态持久化至 `chrome.storage.session`，页面输入框上方同步显示轻量倒计时横幅），冷却期满进入 `half_open` 并在收到健康 `200` / 正常导航响应后自动复位自愈；`pnpm castor:cli status` 返回中的 `riskGuard` 字段实时暴露当前状态、原因与剩余冷却时间。
 - **HTTP `/mcp` 404 会话自愈**：使用 Streamable HTTP（`http://127.0.0.1:18961/mcp`）时，若因服务端重启导致 `mcp-session-id` 失效并返回 HTTP `404`，支持客户端自动重新握手建连。
 
 ### `policy.json` 自动审批与常用诊断命令
@@ -217,7 +220,7 @@ pnpm castor:cli chat "Hello Gemini" --timeout 90
 常用 `castor:cli` 诊断命令：
 
 ```bash
-pnpm castor:cli status                                    # 检查 Daemon、扩展与标签页状态
+pnpm castor:cli status                                    # 检查 Daemon、扩展、标签页与 riskGuard 熔断状态
 pnpm castor:cli find "MCP" --limit 10                     # 搜索 Gemini 会话
 pnpm castor:cli inspect <chatId> --wait 10                # 检查或等待会话完成
 pnpm castor:cli history --limit 20                        # 查看本地 .castor-chats.json 历史

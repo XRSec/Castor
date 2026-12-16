@@ -3,9 +3,11 @@ import {
   CASTOR_ARM_CLIPBOARD_EVENT,
   CASTOR_CLIPBOARD_CAPTURED_EVENT,
   CASTOR_NETWORK_EVENT,
+  CASTOR_RISK_SIGNAL_EVENT,
   CASTOR_SIDEBAR_NETWORK_EVENT,
   type ArmClipboardDetail,
   type ClipboardCapturedDetail,
+  type MainWorldRiskSignalDetail,
   type SidebarNetworkEventDetail,
   type StreamNetworkEventDetail,
   type StreamNetworkPhase,
@@ -27,6 +29,7 @@ interface XhrTrackingMeta {
   isBatchexecute: boolean;
   ttfbEmitted: boolean;
   terminalEmitted: boolean;
+  riskSignalEmitted: boolean;
 }
 
 declare global {
@@ -35,6 +38,40 @@ declare global {
     __castorVisibilitySpoofInstalled?: boolean;
     __castorNetworkTapInstalled?: boolean;
     __castorUnloadHookInstalled?: boolean;
+  }
+}
+
+function emitRiskSignal(
+  transport: "fetch" | "xhr",
+  status: number,
+  url: string,
+  endpoint: "stream" | "batchexecute",
+): void {
+  try {
+    const detail: MainWorldRiskSignalDetail = {
+      transport,
+      status,
+      url,
+      endpoint,
+      timestamp: Date.now(),
+    };
+    window.dispatchEvent(
+      new CustomEvent<MainWorldRiskSignalDetail>(CASTOR_RISK_SIGNAL_EVENT, {
+        detail,
+      }),
+    );
+  } catch {
+    // Never interfere with host page execution.
+  }
+}
+
+function maybeEmitStreamXhrRiskSignal(
+  meta: XhrTrackingMeta,
+  xhr: XMLHttpRequest,
+): void {
+  if (!meta.riskSignalEmitted && xhr.status === 429) {
+    meta.riskSignalEmitted = true;
+    emitRiskSignal("xhr", 429, meta.url, "stream");
   }
 }
 
@@ -143,6 +180,9 @@ async function readResponseTextBounded(
 
 function observeBatchexecuteFetch(response: Response, url: string): void {
   if (!response.ok) {
+    if (response.status === 429) {
+      emitRiskSignal("fetch", 429, url, "batchexecute");
+    }
     return;
   }
   try {
@@ -166,6 +206,10 @@ function observeBatchexecuteFetch(response: Response, url: string): void {
 
 function handleBatchexecuteXhrLoad(xhr: XMLHttpRequest, url: string): void {
   try {
+    if (xhr.status === 429) {
+      emitRiskSignal("xhr", 429, url, "batchexecute");
+      return;
+    }
     if (
       xhr.status < 200 ||
       xhr.status >= 300 ||
@@ -308,6 +352,9 @@ function extractFetchUrl(input: RequestInfo | URL): string {
                   status: response.status,
                   error: `HTTP ${response.status}`,
                 });
+                if (response.status === 429) {
+                  emitRiskSignal("fetch", 429, url, "stream");
+                }
               }
 
               try {
@@ -395,6 +442,7 @@ function extractFetchUrl(input: RequestInfo | URL): string {
         }
         try {
           if (xhr.readyState >= XMLHttpRequest.HEADERS_RECEIVED) {
+            maybeEmitStreamXhrRiskSignal(meta, xhr);
             if (
               !meta.ttfbEmitted &&
               xhr.status >= 200 &&
@@ -431,6 +479,9 @@ function extractFetchUrl(input: RequestInfo | URL): string {
         }
         if (meta.isBatchexecute) {
           handleBatchexecuteXhrLoad(xhr, meta.url);
+        }
+        if (meta.isStreamGenerate) {
+          maybeEmitStreamXhrRiskSignal(meta, xhr);
         }
         if (!meta.isStreamGenerate || meta.terminalEmitted) {
           return;
@@ -510,6 +561,7 @@ function extractFetchUrl(input: RequestInfo | URL): string {
           isBatchexecute,
           ttfbEmitted: false,
           terminalEmitted: false,
+          riskSignalEmitted: false,
         });
       } catch {
         // Ignore URL parsing errors.
@@ -523,6 +575,7 @@ function extractFetchUrl(input: RequestInfo | URL): string {
         if (meta.isStreamGenerate) {
           meta.ttfbEmitted = false;
           meta.terminalEmitted = false;
+          meta.riskSignalEmitted = false;
           emitNetworkEvent("xhr", "request_start", meta.url);
         }
         attachXhrListeners(this);

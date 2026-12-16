@@ -23,7 +23,7 @@ Before dispatching prompts (or when diagnosing connection failures):
    ```bash
    pnpm castor:cli status
    ```
-3. Confirm the daemon reports `extensionConnected: true`. If `false` or the WS port (`18960`) is unreachable, ensure an MCP server instance (leader daemon) is running, reload the extension in `chrome://extensions`, and refresh the `gemini.google.com` tab.
+3. Confirm the daemon reports `extensionConnected: true`. If `riskGuard` is present with `state: "open"` or `"half_open"`, background/MCP new-tab navigations will fail fast until cooldown/self-healing completes (`reason`, `remainingMs`, `consecutiveTrips` are shown in `status`). If `extensionConnected` is `false` or the WS port (`18960`) is unreachable, ensure an MCP server instance (leader daemon) is running, reload the extension in `chrome://extensions`, and refresh the `gemini.google.com` tab.
 
 ## Standard MCP Tool Workflow
 
@@ -66,7 +66,7 @@ All `castor_chat` and `castor_inspect` calls return:
      ```
      via `castor_inspect`.
    - `timeout`: **NEVER blindly re-send `castor_chat`** (re-sending causes duplicate prompts while Gemini is still streaming or waiting on tools). Poll with `castor_inspect({ chat_id, wait_until_idle_sec: 30 })` (use a larger `wait_until_idle_sec` such as `60`–`90` for multi-tool or auto-continue tasks) until `status` settles to `completed`, `needs_human_approval`, or `error`.
-   - `error`: Read `error`, check `reconciled_after_reload` / `dispatch_attempt`, and verify extension & DOM state with `pnpm castor:cli status` or `castor_inspect` before retrying.
+   - `error`: Read `error`, check `reconciled_after_reload` / `dispatch_attempt`, and verify extension, `riskGuard`, & DOM state with `pnpm castor:cli status` or `castor_inspect` before retrying. If the error reports an open/half-open `Castor risk guard` circuit breaker, do **not** retry in a tight loop—check `riskGuard` cooldown via `pnpm castor:cli status` and wait for cooldown/self-healing.
 
 ## Auto-Continue & Policy Rules
 
@@ -114,6 +114,7 @@ Endpoints exposed:
 - **Unified Tab Pool & Stream/Auto-Scroll Hardening:** Castor manages both human and MCP Gemini tabs (`1-Chat-1-Tab` isolation, `chrome.storage.session` persistence, busy-demote / idle-promote switching, 5-tab background LRU cap with elastic overload + 5-min TTL alarm GC, queue-protected tab exemption, and single-retry auto-respawn). Main-world stream sensing supports both `StreamGenerate` and `processSession` / `:processSession` endpoints; unfocused/background tabs use hardened paste+`InputEvent` injection, `MutationObserver` send-button detection, and smart sticky-bottom auto-scroll (3-tier fallback, 5.5s hydration window, `>120px` user scroll-up unlock, `<=48px` or FAB re-arm).
 - **Persistent Web Message Queue:** Queued prompts created in Gemini Web's composer-docked Shadow DOM bar are persisted authoritatively in `.castor-queues.json` (with offline `chrome.storage.local` cache), auto-scroll to new items while preserving `scrollTop` when browsing older entries, restore across reloads/tab switches, and drain silently once idle (strictly after auto-continue rounds complete, preserving unsent drafts and never colliding with in-flight MCP `castor_chat`).
 - **Dual-Source Cross-Device Session Sensing (`SessionChangeWatcher`):** Combines read-only `batchexecute` sidebar network parsing (with timestamp & partition metadata, 2MB cap) and a 1200ms debounced sidebar `MutationObserver` + multi-tab fallback sentinel (top 30 items, separate `Pinned` / `Recent` baselines in `chrome.storage.session`). Changed idle open tabs auto-reload safely when draft-free and queue-free; changed unopened sessions auto-open in the background under 4 anti-thrash guardrails (5-min manual-close suppression, 2-min intentional-close anti-bounce, 60s per-chat cooldown, max 2 opens per cycle). Still prefer `force_refresh: true` in `castor_inspect` whenever you explicitly need the very latest mobile turns on demand.
+- **Navigation Throttling & RiskGuard Circuit Breaker:** Background/MCP navigations are serialized (`concurrency = 1`) with `2.5–4.5s` random jitter and dedupe coalescing (human foreground clicks bypass immediately). On `HTTP 429`, auth/consent redirects, `/sorry` CAPTCHAs, region-unavailable routes, or policy redirects, the `5m–15m` backoff breaker trips (`open` -> `half_open` -> `closed` on healthy `200`/navigation), failing fast on new background/MCP navigations and exposing `riskGuard` in `castor.status` / `pnpm castor:cli status`.
 
 ### CLI Diagnostics
 
@@ -132,6 +133,7 @@ pnpm castor:cli reload-ext [--delay <ms>]
 | Symptom | Cause | Fix |
 |---|---|---|
 | `extensionConnected: false` | Extension not loaded, service worker asleep, or no `gemini.google.com` tab | Reload unpacked extension in `chrome://extensions`, open/refresh `https://gemini.google.com`, re-run `pnpm castor:cli status` |
+| `Castor risk guard is open` | Rate limit (`429`), auth/region redirect, or CAPTCHA tripped circuit breaker | Run `pnpm castor:cli status` to check `riskGuard.reason` & `remainingMs`; wait out cooldown or resolve redirect in browser |
 | `status: "timeout"` on long tasks | Model still generating or executing tools past `wait_timeout_sec` | Poll with `castor_inspect({ chat_id, wait_until_idle_sec: 30 })`; do not re-send `castor_chat` |
 | `status: "needs_human_approval"` | Tool matched `ask` or fell through to `defaultDecision: "ask"` | Ask user to approve/deny in browser tab, or test/adjust `policy.json` with `pnpm castor:cli eval-policy` |
 | Selector / extraction errors | Gemini Web DOM updated or tab stuck mid-reload | Run `pnpm castor:cli dump-dom --chat <id>` to inspect matched selectors; reload extension and refresh tab |

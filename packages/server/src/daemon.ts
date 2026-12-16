@@ -18,6 +18,7 @@ import {
   DaemonQueueRollbackParamsSchema,
   DaemonQueueSnapshotParamsSchema,
   DaemonReportAutoApprovalParamsSchema,
+  ExtensionStatusPayloadSchema,
   HEARTBEAT_INTERVAL_MS,
   HelloMessageSchema,
   SessionObservedPayloadSchema,
@@ -52,6 +53,7 @@ import {
   type ExtReloadExtensionResult,
   type ExtSendPromptResult,
   type InlineFileSummary,
+  type RiskGuardSnapshot,
   type RpcError,
   type RpcMethod,
   type RpcRequest,
@@ -174,6 +176,7 @@ export class CastorDaemon {
   private readonly clients = new Map<WebSocket, ClientRecord>();
   private extensionSocket: WebSocket | null = null;
   private extensionMeta: { clientId: string; version: string } | null = null;
+  private extensionRiskGuard: RiskGuardSnapshot | undefined = undefined;
 
   private readonly pendingExtensionRpcs = new Map<string, PendingRpc>();
   private readonly turns = new Map<string, StoredTurn>();
@@ -328,6 +331,7 @@ export class CastorDaemon {
     this.clients.clear();
     this.extensionSocket = null;
     this.extensionMeta = null;
+    this.extensionRiskGuard = undefined;
 
     const wss = this.wss;
     this.wss = null;
@@ -399,6 +403,7 @@ export class CastorDaemon {
       if (ws === this.extensionSocket) {
         this.extensionSocket = null;
         this.extensionMeta = null;
+        this.extensionRiskGuard = undefined;
 
         for (const [id, pending] of this.pendingExtensionRpcs) {
           clearTimeout(pending.timer);
@@ -455,6 +460,7 @@ export class CastorDaemon {
             clientId: parsedHello.clientId,
             version: parsedHello.version,
           };
+          this.extensionRiskGuard = undefined;
 
           this.sendWire(ws, {
             type: "hello_ack",
@@ -800,6 +806,22 @@ export class CastorDaemon {
   }
 
   private handleExtensionEvent(msg: EventMessage): void {
+    if (msg.event === "extension_status") {
+      const payload = ExtensionStatusPayloadSchema.parse(msg.payload);
+      if (!payload.connected) {
+        this.extensionRiskGuard = undefined;
+      } else if (payload.riskGuard !== undefined) {
+        this.extensionRiskGuard = payload.riskGuard;
+      }
+      this.broadcastToClients({
+        type: "event",
+        event: "extension_status",
+        payload,
+        timestamp: msg.timestamp ?? Date.now(),
+      });
+      return;
+    }
+
     if (msg.event === "turn_state_changed") {
       const payload = TurnStateChangedPayloadSchema.parse(msg.payload);
       const canonicalChatId = this.resolveChatAlias(payload.snapshot.chatId);
@@ -2095,7 +2117,32 @@ export class CastorDaemon {
     }
   }
 
+  private getProjectedExtensionRiskGuard(
+    now = Date.now(),
+  ): RiskGuardSnapshot | undefined {
+    const cached = this.extensionRiskGuard;
+    if (!cached) {
+      return undefined;
+    }
+    if (cached.state === "open" && cached.cooldownUntil !== undefined) {
+      const remainingMs = Math.max(0, Math.round(cached.cooldownUntil - now));
+      if (remainingMs === 0) {
+        return {
+          ...cached,
+          state: "half_open",
+          remainingMs: 0,
+        };
+      }
+      return {
+        ...cached,
+        remainingMs,
+      };
+    }
+    return cached;
+  }
+
   async handleCastorStatus(): Promise<CastorStatusResult> {
+    const projectedRiskGuard = this.getProjectedExtensionRiskGuard();
     return {
       daemonVersion: this.config.serverVersion,
       wsHost: this.config.wsHost,
@@ -2111,6 +2158,7 @@ export class CastorDaemon {
       recentChats: this.chatHistory.list(),
       policyVersion: this.policyEngine.getVersion(),
       uptimeMs: Date.now() - this.startedAt,
+      ...(projectedRiskGuard ? { riskGuard: projectedRiskGuard } : {}),
     };
   }
 

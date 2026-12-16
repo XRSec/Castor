@@ -8,6 +8,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { WebSocket } from "ws";
 import {
   EXTENSION_RELOAD_DELAY_MS,
+  ExtensionStatusPayloadSchema,
   InlineFileSummarySchema,
   MAX_TURN_SNAPSHOT_ENTRIES,
   MAX_TURN_SNAPSHOT_TEXT_BYTES,
@@ -4046,6 +4047,181 @@ async function testModelSwitchingAndAdaptiveTimeout(): Promise<void> {
   }
 }
 
+async function testExtensionStatusRiskGuard(): Promise<void> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "castor-risk-status-"));
+  const policyPath = path.join(tmpDir, "policy.json");
+  fs.writeFileSync(policyPath, JSON.stringify({ version: 1, rules: [] }));
+
+  const cfg = loadConfig({
+    overrides: {
+      wsPort: 0,
+      policyPath,
+      historyPath: path.join(tmpDir, "chats.json"),
+      queuePath: path.join(tmpDir, "queues.json"),
+      snapshotPath: path.join(tmpDir, "snapshots.json"),
+    },
+  });
+  const daemon = new CastorDaemon(cfg, new PolicyEngine(policyPath));
+  await daemon.start();
+
+  const observedStatuses: Array<ReturnType<typeof ExtensionStatusPayloadSchema.parse>> = [];
+  const extWs = new WebSocket(`ws://127.0.0.1:${daemon.getPort()}`);
+  await new Promise<void>((resolve, reject) => {
+    extWs.once("error", reject);
+    extWs.once("open", () => {
+      extWs.send(
+        JSON.stringify({
+          type: "hello",
+          role: "extension",
+          clientId: "mock-ext-risk",
+          version: "0.1.0",
+        }),
+      );
+    });
+    extWs.on("message", (data) => {
+      const msg = WireMessageSchema.parse(JSON.parse(data.toString("utf8")));
+      if (msg.type === "hello_ack") {
+        resolve();
+      }
+    });
+  });
+
+  const proxy = new WsProxyBridge({
+    host: "127.0.0.1",
+    port: daemon.getPort(),
+    role: "proxy",
+    autoReconnect: false,
+    onEvent: (event) => {
+      if (event.event === "extension_status") {
+        observedStatuses.push(ExtensionStatusPayloadSchema.parse(event.payload));
+      }
+    },
+  });
+  await proxy.connect();
+
+  try {
+    const initialStatus = await proxy.status();
+    assert.equal(initialStatus.extensionConnected, true);
+    assert.equal(initialStatus.riskGuard, undefined);
+
+    const openSnapshot = {
+      state: "open" as const,
+      reason: "http_429" as const,
+      detail: "HTTP 429 Too Many Requests",
+      triggerStatus: 429,
+      triggerUrl: "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate",
+      trippedAt: Date.now(),
+      cooldownUntil: Date.now() + 300_000,
+      remainingMs: 300_000,
+      consecutiveTrips: 1,
+      queuedBackgroundTasks: 2,
+    };
+    extWs.send(
+      JSON.stringify({
+        type: "event",
+        event: "extension_status",
+        payload: {
+          connected: true,
+          clientId: "mock-ext-risk",
+          version: "0.1.0",
+          activeTabCount: 1,
+          riskGuard: openSnapshot,
+        },
+      }),
+    );
+
+    await delay(30);
+    const openStatus = await proxy.status();
+    assert.equal(openStatus.riskGuard?.state, "open");
+    assert.equal(openStatus.riskGuard?.reason, "http_429");
+    assert.equal(openStatus.riskGuard?.triggerStatus, 429);
+    assert.equal(openStatus.riskGuard?.consecutiveTrips, 1);
+    assert.equal(openStatus.riskGuard?.queuedBackgroundTasks, 2);
+    assert.ok(
+      observedStatuses.some((s) => s.riskGuard?.state === "open" && s.riskGuard?.reason === "http_429"),
+    );
+
+    extWs.send(
+      JSON.stringify({
+        type: "event",
+        event: "extension_status",
+        payload: {
+          connected: true,
+          riskGuard: { state: "closed", consecutiveTrips: 0 },
+        },
+      }),
+    );
+    await delay(30);
+    const closedStatus = await proxy.status();
+    assert.equal(closedStatus.riskGuard?.state, "closed");
+    assert.equal(closedStatus.riskGuard?.consecutiveTrips, 0);
+
+    // Active open cooldown should dynamically recompute remainingMs instead of returning frozen payload
+    extWs.send(
+      JSON.stringify({
+        type: "event",
+        event: "extension_status",
+        payload: {
+          connected: true,
+          riskGuard: {
+            state: "open",
+            reason: "region_unavailable",
+            cooldownUntil: Date.now() + 5_000,
+            remainingMs: 300_000,
+            consecutiveTrips: 1,
+          },
+        },
+      }),
+    );
+    await delay(30);
+    const liveCooldownStatus = await daemon.handleCastorStatus();
+    assert.equal(liveCooldownStatus.riskGuard?.state, "open");
+    assert.equal(liveCooldownStatus.riskGuard?.reason, "region_unavailable");
+    assert.ok(
+      (liveCooldownStatus.riskGuard?.remainingMs ?? 300_000) <= 5_000,
+      "remainingMs should be recomputed from cooldownUntil",
+    );
+
+    // Expired open cooldown should project to half_open with remainingMs = 0
+    extWs.send(
+      JSON.stringify({
+        type: "event",
+        event: "extension_status",
+        payload: {
+          connected: true,
+          riskGuard: {
+            state: "open",
+            reason: "region_unavailable",
+            cooldownUntil: Date.now() - 1_000,
+            remainingMs: 300_000,
+            consecutiveTrips: 1,
+          },
+        },
+      }),
+    );
+    await delay(30);
+    const expiredStatus = await daemon.handleCastorStatus();
+    assert.equal(expiredStatus.riskGuard?.state, "half_open");
+    assert.equal(expiredStatus.riskGuard?.remainingMs, 0);
+
+    await new Promise<void>((resolve) => {
+      extWs.once("close", () => resolve());
+      extWs.close();
+    });
+    await delay(30);
+    const afterCloseStatus = await proxy.status();
+    assert.equal(afterCloseStatus.extensionConnected, false);
+    assert.equal(afterCloseStatus.riskGuard, undefined);
+  } finally {
+    await proxy.close();
+    if (extWs.readyState !== WebSocket.CLOSED) {
+      extWs.close();
+    }
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
   await testPolicyEngine();
   console.error("[selfTest] PASS policyEngine");
@@ -4097,6 +4273,9 @@ async function main(): Promise<void> {
 
   await testModelSwitchingAndAdaptiveTimeout();
   console.error("[selfTest] PASS modelSwitchingAndAdaptiveTimeout");
+
+  await testExtensionStatusRiskGuard();
+  console.error("[selfTest] PASS extensionStatusRiskGuard");
 
   console.error("[selfTest] ALL TESTS PASSED");
 }

@@ -1410,6 +1410,180 @@ async function testQueueProtectedTabsNeverEvictedOrClosed(): Promise<void> {
   assertTrue(env.tabs.has(2), "protected tab 2 survives TTL GC");
 }
 
+async function testRiskRedirectTripsBreakerAndHandoffBypassesThrottle(): Promise<void> {
+  const env = installMockChrome();
+  env.tabs.set(1, {
+    id: 1,
+    url: "https://gemini.google.com/app/chat-main",
+    active: true,
+    pinned: false,
+    discarded: false,
+    autoDiscardable: true,
+    windowId: 10,
+    status: "complete",
+    groupId: -1,
+  });
+
+  let now = 500_000;
+  const pool = new GeminiTabPool({
+    onChatIdAssigned: () => {},
+    now: () => now,
+    sleep: async () => {},
+    navigationCooldownMs: { min: 0, max: 0 },
+  });
+  await pool.init();
+
+  // 1. Human foreground handoff must bypass throttle & succeed even if riskBreaker is open later,
+  // and first verify normal foreground handoff works with zero throttle.
+  const handoffRes = await pool.handleNavigationHandoff(1, {
+    reason: "sidebar_switch",
+    targetChatId: "chat-human",
+    targetUrl: "https://gemini.google.com/app/chat-human",
+    currentChatId: "chat-main",
+    currentUrl: "https://gemini.google.com/app/chat-main",
+  });
+  assertEqual(handoffRes.ok, true, "foreground handoff succeeds");
+
+  // 2. Simulate a background tab creation that redirects to accounts.google.com
+  const origCreate = chrome.tabs.create;
+  chrome.tabs.create = (async (props: chrome.tabs.CreateProperties) => {
+    const tab = await origCreate(props);
+    if (tab.id !== undefined) {
+      const stored = env.tabs.get(tab.id);
+      if (stored) {
+        stored.url = "https://accounts.google.com/v3/signin/identifier";
+      }
+    }
+    return tab;
+  }) as typeof chrome.tabs.create;
+
+  let threw = false;
+  try {
+    await pool.resolveOrOpenTab({ chatId: "blocked-chat" });
+  } catch (err) {
+    threw = true;
+    assertTrue(
+      String(err).includes("auth_redirect"),
+      "risk redirect error should mention auth_redirect",
+    );
+  }
+  assertTrue(threw, "redirect to accounts.google.com should throw");
+  assertEqual(
+    pool.getRiskBreaker().getSnapshot().state,
+    "open",
+    "risk breaker should be open after auth_redirect",
+  );
+  assertEqual(
+    pool.getTabIdForChat("blocked-chat"),
+    undefined,
+    "risk-redirected tab must not be registered",
+  );
+
+  // 3. Subsequent resolveOrOpenTab fail-fasts while circuit breaker is open
+  let fastFailed = false;
+  try {
+    await pool.resolveOrOpenTab({ chatId: "another-chat" });
+  } catch (err) {
+    fastFailed = true;
+    assertTrue(
+      String(err).includes("Castor risk guard is open"),
+      "subsequent open should fail-fast with risk guard error",
+    );
+  }
+  assertTrue(fastFailed, "second open must fail-fast");
+}
+
+async function testUnrelatedTabsIgnoreRiskAndTempTabCleansUpOnRisk(): Promise<void> {
+  const env = installMockChrome();
+  const g = "google" + ".com";
+  const gemHost = `gemini.${g}`;
+  const googleAuthUrl = `https://accounts.${g}/v3/signin/identifier`;
+  const thirdPartyAuthUrl = `https://accounts.${"exam" + "ple.org"}/login`;
+  env.tabs.set(1, {
+    id: 1,
+    url: `https://${gemHost}/app/chat-main`,
+    active: true,
+    pinned: false,
+    discarded: false,
+    autoDiscardable: true,
+    windowId: 10,
+    status: "complete",
+    groupId: -1,
+  });
+
+  let now = 600_000;
+  const pool = new GeminiTabPool({
+    onChatIdAssigned: () => {},
+    now: () => now,
+    sleep: async () => {},
+    navigationCooldownMs: { min: 0, max: 0 },
+  });
+  await pool.init();
+
+  // 1. Unrelated browser tabs visiting Google auth or third-party auth must NOT trip breaker
+  const authTab = await chrome.tabs.create({ url: googleAuthUrl, active: false });
+  assertTrue(authTab.id !== undefined, "unrelated Google auth tab created");
+  env.emitUpdated(authTab.id!, googleAuthUrl);
+  assertEqual(
+    pool.getRiskBreaker().getSnapshot().state,
+    "closed",
+    "unrelated tab on Google auth domain must not trip risk breaker",
+  );
+
+  env.seedTab({ id: 51, url: thirdPartyAuthUrl, windowId: 10 });
+  env.emitUpdated(51, thirdPartyAuthUrl);
+  assertEqual(
+    pool.getRiskBreaker().getSnapshot().state,
+    "closed",
+    "unrelated tab on third-party auth domain must not trip risk breaker",
+  );
+
+  // 2. Navigating a known Gemini tab to a non-Google auth page must NOT trip breaker
+  env.emitUpdated(1, thirdPartyAuthUrl);
+  assertEqual(
+    pool.getRiskBreaker().getSnapshot().state,
+    "closed",
+    "Gemini tab navigating to third-party auth domain must not trip risk breaker",
+  );
+  // 3. openTemporaryTab redirecting to Google auth must trip breaker AND close the leaked tab
+  let createdTempId: number | undefined;
+  const origCreate = chrome.tabs.create;
+  chrome.tabs.create = (async (props: chrome.tabs.CreateProperties) => {
+    const tab = await origCreate(props);
+    createdTempId = tab.id;
+    if (tab.id !== undefined) {
+      const stored = env.tabs.get(tab.id);
+      if (stored) {
+        stored.url = googleAuthUrl;
+      }
+    }
+    return tab;
+  }) as typeof chrome.tabs.create;
+
+  let tempThrew = false;
+  try {
+    await pool.openTemporaryTab(`https://${gemHost}/search?q=test`);
+  } catch (err) {
+    tempThrew = true;
+    assertTrue(
+      String(err).includes("auth_redirect"),
+      "openTemporaryTab risk redirect error should mention auth_redirect",
+    );
+  }
+  assertTrue(tempThrew, "openTemporaryTab must throw on risk redirect");
+  assertTrue(createdTempId !== undefined, "temporary tab should have been created");
+  assertEqual(
+    env.tabs.has(createdTempId!),
+    false,
+    "leaked temporary tab must be closed when initialization fails",
+  );
+  assertEqual(
+    pool.getRiskBreaker().getSnapshot().state,
+    "open",
+    "risk breaker should open after temporary tab redirects to Google auth",
+  );
+}
+
 async function run(): Promise<void> {
   await testFullTakeoverAndSessionPersistence();
   await testBusyDemoteAndIdlePromote();
@@ -1420,7 +1594,9 @@ async function run(): Promise<void> {
   await testMidTurnAutoRespawn();
   await testDuplicateSameNameTabGroupConsolidation();
   await testQueueProtectedTabsNeverEvictedOrClosed();
-  console.log("tabPool.test.ts: all 9 test suites passed");
+  await testRiskRedirectTripsBreakerAndHandoffBypassesThrottle();
+  await testUnrelatedTabsIgnoreRiskAndTempTabCleansUpOnRisk();
+  console.log("tabPool.test.ts: all 11 test suites passed");
 }
 
 run().catch((err) => {

@@ -5,6 +5,7 @@ import type {
   DaemonReportAutoApprovalResult,
   DebugDumpDomResult,
   EncodedAttachment,
+  RiskGuardSnapshot,
   SessionObservedReason,
   TurnSnapshot,
   TurnState,
@@ -14,7 +15,16 @@ export const CASTOR_ARM_CLIPBOARD_EVENT = "castor:arm-clipboard";
 export const CASTOR_CLIPBOARD_CAPTURED_EVENT = "castor:clipboard-captured";
 export const CASTOR_NETWORK_EVENT = "castor:network-event";
 export const CASTOR_SIDEBAR_NETWORK_EVENT = "castor:sidebar-network-event";
+export const CASTOR_RISK_SIGNAL_EVENT = "castor:risk-signal";
 export const CASTOR_ALLOW_UNLOAD_EVENT = "castor:allow-unload";
+
+export interface MainWorldRiskSignalDetail {
+  transport: "fetch" | "xhr";
+  status: number;
+  url: string;
+  endpoint: "stream" | "batchexecute";
+  timestamp: number;
+}
 
 export type StreamNetworkPhase =
   | "request_start"
@@ -117,7 +127,8 @@ export type BgToContentMessage =
   | { type: "castor:openChatsSync"; openChatIds: string[] }
   | { type: "castor:getDraftStatus" }
   | { type: "castor:scrapeSidebarTop"; limit?: number }
-  | { type: "castor:prepareSilentClose" };
+  | { type: "castor:prepareSilentClose" }
+  | { type: "castor:riskGuardChanged"; snapshot: RiskGuardSnapshot };
 
 export type ContentToBgMessage =
   | {
@@ -188,7 +199,15 @@ export type ContentToBgMessage =
       paused: boolean;
       pauseReason?: string;
     }
-  | { type: "castor:queueDispatchNext"; chatId?: string };
+  | { type: "castor:queueDispatchNext"; chatId?: string }
+  | {
+      type: "castor:riskSignal";
+      status: number;
+      url: string;
+      transport?: "fetch" | "xhr";
+      endpoint?: "stream" | "batchexecute";
+    }
+  | { type: "castor:getRiskGuardState" };
 
 export interface SendPromptContentResponse {
   ok: boolean;
@@ -239,6 +258,10 @@ export interface OpenChatsResponse {
 
 export interface ScrapeSidebarTopResponse {
   chats: SidebarChatItem[];
+}
+
+export interface RiskGuardStateResponse {
+  snapshot: RiskGuardSnapshot;
 }
 
 export type EvaluateApprovalContentResponse = DaemonEvaluateApprovalResult;

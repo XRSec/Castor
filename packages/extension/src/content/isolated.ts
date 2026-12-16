@@ -2,6 +2,7 @@ import {
   buildGeminiAppUrl,
   isGeminiChatRoute,
   parseGeminiUrl,
+  type RiskGuardSnapshot,
   type SessionObservedReason,
 } from "@castor/shared";
 import { extractLatestMarkdown } from "../dom/extractor.js";
@@ -19,13 +20,16 @@ import {
 import {
   CASTOR_ALLOW_UNLOAD_EVENT,
   CASTOR_NETWORK_EVENT,
+  CASTOR_RISK_SIGNAL_EVENT,
   CASTOR_SIDEBAR_NETWORK_EVENT,
   type BgToContentMessage,
   type ContentToBgMessage,
   type DraftStatusContentResponse,
   type HandoffNavigationResponse,
+  type MainWorldRiskSignalDetail,
   type OpenChatsResponse,
   type QueueActionResponse,
+  type RiskGuardStateResponse,
   type ScrapeSidebarTopResponse,
   type SendPromptContentResponse,
   type SidebarChatItem,
@@ -96,6 +100,7 @@ declare global {
   let lastObservedRoute = initialParsed.route;
   let lastObservedTitle = getCleanPageTitle(lastObservedChatId);
   let enqueueInFlight = false;
+  let riskGuardState: RiskGuardSnapshot | null = null;
 
   let onDocumentClick: ((event: MouseEvent) => void) | null = null;
   let onDocumentKeyDown: ((event: KeyboardEvent) => void) | null = null;
@@ -104,6 +109,8 @@ declare global {
   let onWindowFocus: (() => void) | null = null;
   let onWindowBeforeUnload: ((event: BeforeUnloadEvent) => void) | null = null;
   let onSuperseded: ((event: Event) => void) | null = null;
+  let onNetworkEvent: ((event: Event) => void) | null = null;
+  let onRiskSignalEvent: ((event: Event) => void) | null = null;
   let onSidebarNetworkEvent: ((event: Event) => void) | null = null;
 
   function shutdownIsolatedRuntime(): void {
@@ -132,6 +139,14 @@ declare global {
       sidebarObserver.disconnect();
       sidebarObserver = null;
       observedSidebarEl = null;
+    }
+    if (onNetworkEvent) {
+      window.removeEventListener(CASTOR_NETWORK_EVENT, onNetworkEvent);
+      onNetworkEvent = null;
+    }
+    if (onRiskSignalEvent) {
+      window.removeEventListener(CASTOR_RISK_SIGNAL_EVENT, onRiskSignalEvent);
+      onRiskSignalEvent = null;
     }
     if (onSidebarNetworkEvent) {
       window.removeEventListener(
@@ -490,6 +505,22 @@ declare global {
     });
   }
 
+  function applyRiskGuardSnapshot(snapshot: RiskGuardSnapshot | null): void {
+    riskGuardState = snapshot;
+    queueUi?.setRiskGuard(snapshot);
+  }
+
+  function syncRiskGuardFromBackground(): void {
+    void safeSendRuntimeMessage<RiskGuardStateResponse>(
+      { type: "castor:getRiskGuardState" },
+      shutdownIsolatedRuntime,
+    ).then((res) => {
+      if (res?.snapshot) {
+        applyRiskGuardSnapshot(res.snapshot);
+      }
+    });
+  }
+
   devmodeUi = new CastorDevModeUi({
     getSnapshot: () => fsm.getSnapshot(),
     isBusy: () => fsm.isBusy(),
@@ -552,14 +583,62 @@ declare global {
     },
   });
 
-  window.addEventListener(CASTOR_NETWORK_EVENT, (event: Event) => {
+  onNetworkEvent = (event: Event): void => {
     const detail = (event as CustomEvent<StreamNetworkEventDetail | undefined>)
       .detail;
     if (!detail || typeof detail.phase !== "string") {
       return;
     }
     fsm.handleNetworkEvent(detail);
-  });
+    if (
+      detail.phase === "ttfb_200" &&
+      riskGuardState &&
+      riskGuardState.state !== "closed"
+    ) {
+      const parsed = parseGeminiUrl(window.location.href);
+      if (parsed.isGemini && isGeminiChatRoute(parsed.route)) {
+        void safeSendRuntimeMessage(
+          {
+            type: "castor:riskSignal",
+            status: detail.status ?? 200,
+            url: detail.url,
+            transport: detail.transport,
+            endpoint: "stream",
+          },
+          shutdownIsolatedRuntime,
+        );
+      }
+    }
+  };
+  window.addEventListener(CASTOR_NETWORK_EVENT, onNetworkEvent);
+
+  onRiskSignalEvent = (event: Event): void => {
+    if (typeof chrome === "undefined" || !chrome.runtime?.id) {
+      shutdownIsolatedRuntime();
+      return;
+    }
+    const detail = (
+      event as CustomEvent<MainWorldRiskSignalDetail | undefined>
+    ).detail;
+    if (
+      !detail ||
+      typeof detail.status !== "number" ||
+      typeof detail.url !== "string"
+    ) {
+      return;
+    }
+    void safeSendRuntimeMessage(
+      {
+        type: "castor:riskSignal",
+        status: detail.status,
+        url: detail.url,
+        ...(detail.transport ? { transport: detail.transport } : {}),
+        ...(detail.endpoint ? { endpoint: detail.endpoint } : {}),
+      },
+      shutdownIsolatedRuntime,
+    );
+  };
+  window.addEventListener(CASTOR_RISK_SIGNAL_EVENT, onRiskSignalEvent);
 
   onSidebarNetworkEvent = (event: Event): void => {
     if (typeof chrome === "undefined" || !chrome.runtime?.id) {
@@ -819,12 +898,14 @@ declare global {
   onVisibilityChange = (): void => {
     if (document.visibilityState === "visible") {
       syncQueueFromBackground();
+      syncRiskGuardFromBackground();
     }
   };
   document.addEventListener("visibilitychange", onVisibilityChange);
 
   onWindowFocus = (): void => {
     syncQueueFromBackground();
+    syncRiskGuardFromBackground();
   };
   window.addEventListener("focus", onWindowFocus);
 
@@ -853,6 +934,7 @@ declare global {
   devmodeUi.mount();
   queueUi.mount();
   syncQueueFromBackground();
+  syncRiskGuardFromBackground();
   emitSessionObserved("discovered");
   refreshKnownOpenChats();
 
@@ -1044,6 +1126,12 @@ declare global {
             } catch {
               // Ignore dispatch errors.
             }
+            sendResponse({ ok: true });
+            return false;
+          }
+
+          case "castor:riskGuardChanged": {
+            applyRiskGuardSnapshot(message.snapshot);
             sendResponse({ ok: true });
             return false;
           }

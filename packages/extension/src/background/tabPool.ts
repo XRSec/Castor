@@ -14,6 +14,15 @@ import {
   type TurnState as TurnStateType,
 } from "@castor/shared";
 import type { HandoffNavigationResponse } from "../shared/messages.js";
+import {
+  NavigationThrottleQueue,
+  type NavigationPriority,
+} from "./navigationThrottle.js";
+import {
+  RiskCircuitBreaker,
+  classifyRiskUrl,
+  formatRiskGuardError,
+} from "./riskCircuitBreaker.js";
 
 const TAB_LOAD_TIMEOUT_MS = 20000;
 const CONTENT_READY_TIMEOUT_MS = 5000;
@@ -107,6 +116,9 @@ export interface GeminiTabPoolOptions {
   maxBackgroundTabs?: number;
   idleTtlMs?: number;
   contentReadyTimeoutMs?: number;
+  navigationThrottle?: NavigationThrottleQueue;
+  riskBreaker?: RiskCircuitBreaker;
+  navigationCooldownMs?: { min: number; max: number };
 }
 
 export interface ResolvedTab {
@@ -268,6 +280,8 @@ export class GeminiTabPool {
   private readonly defaultMaxBackgroundTabs: number;
   private readonly defaultIdleTtlMs: number;
   private readonly contentReadyTimeoutMs: number;
+  private readonly navigationThrottle: NavigationThrottleQueue;
+  private readonly riskBreaker: RiskCircuitBreaker;
 
   private initialized = false;
   private initPromise: Promise<void> | null = null;
@@ -280,6 +294,11 @@ export class GeminiTabPool {
       this.defaultMaxBackgroundTabs = MAX_BACKGROUND_POOL_TABS;
       this.defaultIdleTtlMs = IDLE_TAB_TTL_MS;
       this.contentReadyTimeoutMs = CONTENT_READY_TIMEOUT_MS;
+      this.navigationThrottle = new NavigationThrottleQueue({
+        now: this.now,
+        sleep: this.sleepFn,
+      });
+      this.riskBreaker = new RiskCircuitBreaker({ now: this.now });
     } else {
       this.onChatIdAssigned = options.onChatIdAssigned;
       this.onSessionObserved = options.onSessionObserved;
@@ -293,7 +312,29 @@ export class GeminiTabPool {
       this.defaultIdleTtlMs = options.idleTtlMs ?? IDLE_TAB_TTL_MS;
       this.contentReadyTimeoutMs =
         options.contentReadyTimeoutMs ?? CONTENT_READY_TIMEOUT_MS;
+      this.navigationThrottle =
+        options.navigationThrottle ??
+        new NavigationThrottleQueue({
+          ...(options.navigationCooldownMs
+            ? {
+                minCooldownMs: options.navigationCooldownMs.min,
+                maxCooldownMs: options.navigationCooldownMs.max,
+              }
+            : {}),
+          now: this.now,
+          sleep: this.sleepFn,
+        });
+      this.riskBreaker =
+        options.riskBreaker ?? new RiskCircuitBreaker({ now: this.now });
     }
+  }
+
+  getNavigationThrottle(): NavigationThrottleQueue {
+    return this.navigationThrottle;
+  }
+
+  getRiskBreaker(): RiskCircuitBreaker {
+    return this.riskBreaker;
   }
 
   async init(): Promise<void> {
@@ -350,6 +391,7 @@ export class GeminiTabPool {
           title: changeInfo.title ?? tab.title,
           active: tab.active,
           pinned: changeInfo.pinned ?? tab.pinned,
+          completed: changeInfo.status === "complete",
         });
       }
       if (
@@ -1278,6 +1320,7 @@ export class GeminiTabPool {
   async openBackgroundTabForChat(
     chatId: string,
     accountIndex?: number,
+    options?: { priority?: NavigationPriority },
   ): Promise<ResolvedTab> {
     await this.init();
     const existingTabId = this.getTabIdForChat(chatId);
@@ -1295,20 +1338,34 @@ export class GeminiTabPool {
         return verified;
       }
     }
-    return this.resolveOrOpenTab({ chatId, accountIndex });
+    return this.resolveOrOpenTab({
+      chatId,
+      accountIndex,
+      ...(options?.priority ? { priority: options.priority } : {}),
+    });
   }
 
-  async reloadTabAndWaitReady(tabId: number): Promise<void> {
-    await this.ensureNoDiscard(tabId);
-    await this.disarmBeforeUnloadForTab(tabId);
-    await chrome.tabs.reload(tabId);
-    await this.waitForTabLoad(tabId);
-    await this.ensureContentScriptReady(tabId);
-    const rec = this.tabRecords.get(tabId);
-    if (rec) {
-      rec.lastActiveAt = this.now();
-      this.schedulePersist();
-    }
+  async reloadTabAndWaitReady(
+    tabId: number,
+    options?: { priority?: NavigationPriority },
+  ): Promise<void> {
+    const priority = options?.priority ?? "high";
+    await this.runThrottledNavigation(
+      { priority, dedupeKey: `reload:${tabId}`, label: `reload:${tabId}` },
+      async () => {
+        await this.ensureNoDiscard(tabId);
+        await this.disarmBeforeUnloadForTab(tabId);
+        await chrome.tabs.reload(tabId);
+        await this.waitForTabLoad(tabId);
+        await this.assertHealthyLandingUrl(tabId);
+        await this.ensureContentScriptReady(tabId);
+        const rec = this.tabRecords.get(tabId);
+        if (rec) {
+          rec.lastActiveAt = this.now();
+          this.schedulePersist();
+        }
+      },
+    );
   }
 
   async resolveOrOpenTab(options: {
@@ -1316,15 +1373,17 @@ export class GeminiTabPool {
     newChat?: boolean;
     accountIndex?: number;
     tabId?: number;
+    priority?: NavigationPriority;
   }): Promise<ResolvedTab> {
     await this.init();
+    const priority = options.priority ?? "high";
 
     // 1-Chat-1-Tab hard routing lock: newChat ALWAYS opens an isolated background tab.
     if (options.newChat) {
       const newChatUrl = buildGeminiAppUrl({
         accountIndex: options.accountIndex,
       });
-      return this.openOrReuseBackgroundTab(newChatUrl);
+      return this.openOrReuseBackgroundTab(newChatUrl, undefined, priority);
     }
 
     if (options.tabId !== undefined) {
@@ -1406,28 +1465,43 @@ export class GeminiTabPool {
         chatId: options.chatId,
         accountIndex: options.accountIndex,
       });
-      return this.openOrReuseBackgroundTab(targetUrl, options.chatId);
+      return this.openOrReuseBackgroundTab(targetUrl, options.chatId, priority);
     }
 
     // New chat flow (never hijack any existing chat tab)
     const newChatUrl = buildGeminiAppUrl({
       accountIndex: options.accountIndex,
     });
-    return this.openOrReuseBackgroundTab(newChatUrl);
+    return this.openOrReuseBackgroundTab(newChatUrl, undefined, priority);
   }
 
   private async openOrReuseBackgroundTab(
     targetUrl: string,
     expectedChatId?: string,
+    priority: NavigationPriority = "high",
   ): Promise<ResolvedTab> {
-    const bgTabs = this.getBackgroundPoolRecords();
-    if (bgTabs.length >= this.defaultMaxBackgroundTabs) {
-      const victim = this.findLruIdleBackgroundTab();
-      if (victim) {
-        return this.reuseBackgroundTab(victim.tabId, targetUrl, expectedChatId);
-      }
-    }
-    return this.createAndPrepareTab(targetUrl, expectedChatId);
+    const dedupeKey = expectedChatId ? `open:${expectedChatId}` : undefined;
+    return this.runThrottledNavigation(
+      {
+        priority,
+        ...(dedupeKey ? { dedupeKey } : {}),
+        label: dedupeKey ?? "open:new",
+      },
+      async () => {
+        const bgTabs = this.getBackgroundPoolRecords();
+        if (bgTabs.length >= this.defaultMaxBackgroundTabs) {
+          const victim = this.findLruIdleBackgroundTab();
+          if (victim) {
+            return this.reuseBackgroundTab(
+              victim.tabId,
+              targetUrl,
+              expectedChatId,
+            );
+          }
+        }
+        return this.createAndPrepareTab(targetUrl, expectedChatId);
+      },
+    );
   }
 
   private async reuseBackgroundTab(
@@ -1459,10 +1533,11 @@ export class GeminiTabPool {
     await this.ensureTabInCastorPoolGroup(tabId, undefined, { collapse: true });
     await chrome.tabs.update(tabId, { url: targetUrl });
     await this.waitForTabLoad(tabId);
+    const landedUrl = await this.assertHealthyLandingUrl(tabId, targetUrl);
     await this.ensureContentScriptReady(tabId);
 
     const latestTab = await chrome.tabs.get(tabId);
-    const currentUrl = latestTab.url ?? targetUrl;
+    const currentUrl = latestTab.url ?? landedUrl;
     const parsed = parseGeminiUrl(currentUrl);
     const resolvedChatId =
       parsed.chatId ?? expectedChatId ?? `pending:${tabId}`;
@@ -1612,47 +1687,60 @@ export class GeminiTabPool {
               : {}),
           });
 
-    const created = await chrome.tabs.create({ url: targetUrl, active: false });
-    if (created.id === undefined) {
-      throw new Error(
-        `Failed to create background reconcile tab for chatId "${options.chatId}"`,
-      );
-    }
-    const tabId = created.id;
-    this.managedTabIds.add(tabId);
-    this.registerMapping(tabId, options.chatId, targetUrl, {
-      active: false,
-      pinned: Boolean(created.pinned),
-    });
-    await this.ensureNoDiscard(tabId);
-    await this.ensureTabInCastorPoolGroup(tabId, created.windowId, {
-      collapse: true,
-    });
-    await this.waitForTabLoad(tabId);
-    await this.ensureContentScriptReady(tabId);
+    return this.runThrottledNavigation(
+      {
+        priority: "high",
+        dedupeKey: `reconcile:${options.chatId}`,
+        label: `reconcile:${options.chatId}`,
+      },
+      async () => {
+        const created = await chrome.tabs.create({
+          url: targetUrl,
+          active: false,
+        });
+        if (created.id === undefined) {
+          throw new Error(
+            `Failed to create background reconcile tab for chatId "${options.chatId}"`,
+          );
+        }
+        const tabId = created.id;
+        this.managedTabIds.add(tabId);
+        this.registerMapping(tabId, options.chatId, targetUrl, {
+          active: false,
+          pinned: Boolean(created.pinned),
+        });
+        await this.ensureNoDiscard(tabId);
+        await this.ensureTabInCastorPoolGroup(tabId, created.windowId, {
+          collapse: true,
+        });
+        await this.waitForTabLoad(tabId);
+        const landedUrl = await this.assertHealthyLandingUrl(tabId, targetUrl);
+        await this.ensureContentScriptReady(tabId);
 
-    const latestTab = await chrome.tabs.get(tabId);
-    const currentUrl = latestTab.url ?? targetUrl;
-    const parsedLatest = parseGeminiUrl(currentUrl);
-    if (
-      parsedLatest.isGemini &&
-      parsedLatest.chatId &&
-      parsedLatest.chatId !== options.chatId
-    ) {
-      throw new Error(
-        `Background reconcile tab ${tabId} navigated to unexpected chatId "${parsedLatest.chatId}" (expected "${options.chatId}")`,
-      );
-    }
-    const finalUrl = parsedLatest.isGemini
-      ? parsedLatest.canonicalUrl
-      : currentUrl;
-    this.registerMapping(tabId, options.chatId, finalUrl, {
-      active: Boolean(latestTab.active),
-      pinned: Boolean(latestTab.pinned),
-      title: latestTab.title,
-    });
+        const latestTab = await chrome.tabs.get(tabId);
+        const currentUrl = latestTab.url ?? landedUrl;
+        const parsedLatest = parseGeminiUrl(currentUrl);
+        if (
+          parsedLatest.isGemini &&
+          parsedLatest.chatId &&
+          parsedLatest.chatId !== options.chatId
+        ) {
+          throw new Error(
+            `Background reconcile tab ${tabId} navigated to unexpected chatId "${parsedLatest.chatId}" (expected "${options.chatId}")`,
+          );
+        }
+        const finalUrl = parsedLatest.isGemini
+          ? parsedLatest.canonicalUrl
+          : currentUrl;
+        this.registerMapping(tabId, options.chatId, finalUrl, {
+          active: Boolean(latestTab.active),
+          pinned: Boolean(latestTab.pinned),
+          title: latestTab.title,
+        });
 
-    return { tabId, url: finalUrl, reused: false };
+        return { tabId, url: finalUrl, reused: false };
+      },
+    );
   }
 
   async findTabForAccount(accountIndex?: number): Promise<ResolvedTab | null> {
@@ -1721,27 +1809,45 @@ export class GeminiTabPool {
   }
 
   async navigateIdleSearchTab(tabId: number, url: string): Promise<void> {
-    if (!this.isTabIdle(tabId)) {
-      throw new Error(`Refusing to navigate non-IDLE tab ${tabId}`);
-    }
-    await chrome.tabs.update(tabId, { url });
-    await this.waitForTabLoad(tabId);
-    await this.ensureContentScriptReady(tabId);
+    await this.runThrottledNavigation(
+      { priority: "high", dedupeKey: `search:${tabId}`, label: `search:${tabId}` },
+      async () => {
+        if (!this.isTabIdle(tabId)) {
+          throw new Error(`Refusing to navigate non-IDLE tab ${tabId}`);
+        }
+        await chrome.tabs.update(tabId, { url });
+        await this.waitForTabLoad(tabId);
+        await this.assertHealthyLandingUrl(tabId, url);
+        await this.ensureContentScriptReady(tabId);
+      },
+    );
   }
 
   async openTemporaryTab(url: string): Promise<number> {
-    const tab = await chrome.tabs.create({ url, active: false });
-    if (tab.id === undefined) {
-      throw new Error(`Failed to create tab for ${url}`);
-    }
-    this.managedTabIds.add(tab.id);
-    await this.ensureNoDiscard(tab.id);
-    await this.ensureTabInCastorPoolGroup(tab.id, tab.windowId, {
-      collapse: true,
-    });
-    await this.waitForTabLoad(tab.id);
-    await this.ensureContentScriptReady(tab.id);
-    return tab.id;
+    return this.runThrottledNavigation(
+      { priority: "high", label: "temp_tab" },
+      async () => {
+        const tab = await chrome.tabs.create({ url, active: false });
+        if (tab.id === undefined) {
+          throw new Error(`Failed to create tab for ${url}`);
+        }
+        const tabId = tab.id;
+        this.managedTabIds.add(tabId);
+        try {
+          await this.ensureNoDiscard(tabId);
+          await this.ensureTabInCastorPoolGroup(tabId, tab.windowId, {
+            collapse: true,
+          });
+          await this.waitForTabLoad(tabId);
+          await this.assertHealthyLandingUrl(tabId, url);
+          await this.ensureContentScriptReady(tabId);
+          return tabId;
+        } catch (err) {
+          await this.closeTabSilently(tabId).catch(() => {});
+          throw err;
+        }
+      },
+    );
   }
 
   async closeTab(tabId: number): Promise<void> {
@@ -2253,10 +2359,11 @@ export class GeminiTabPool {
       collapse: true,
     });
     await this.waitForTabLoad(tabId);
+    const landedUrl = await this.assertHealthyLandingUrl(tabId, url);
     await this.ensureContentScriptReady(tabId);
 
     const latestTab = await chrome.tabs.get(tabId);
-    const currentUrl = latestTab.url ?? url;
+    const currentUrl = latestTab.url ?? landedUrl;
     const parsed = parseGeminiUrl(currentUrl);
     const resolvedChatId =
       parsed.chatId ?? expectedChatId ?? `pending:${tabId}`;
@@ -2358,6 +2465,66 @@ export class GeminiTabPool {
     });
   }
 
+  private async runThrottledNavigation<T>(
+    options: {
+      priority: NavigationPriority;
+      dedupeKey?: string;
+      label?: string;
+    },
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    await this.riskBreaker.init();
+    if (this.riskBreaker.isOpen()) {
+      const blocked = this.riskBreaker.evaluateBeforeNavigation(options.priority);
+      throw new Error(blocked.errorMessage ?? "Navigation blocked by risk guard");
+    }
+
+    return this.navigationThrottle.enqueue(async () => {
+      await this.riskBreaker.init();
+      const gate = this.riskBreaker.evaluateBeforeNavigation(options.priority);
+      if (!gate.allowed) {
+        throw new Error(gate.errorMessage ?? "Navigation blocked by risk guard");
+      }
+      try {
+        return await fn();
+      } catch (err) {
+        if (gate.isProbe) {
+          this.riskBreaker.recordProbeFailed();
+        }
+        throw err;
+      }
+    }, options);
+  }
+
+  private async assertHealthyLandingUrl(
+    tabId: number,
+    fallbackUrl?: string,
+  ): Promise<string> {
+    const latestTab = await chrome.tabs.get(tabId).catch(() => null);
+    const landedUrl = latestTab?.url ?? fallbackUrl ?? "";
+    if (!landedUrl) {
+      return landedUrl;
+    }
+    const risk = classifyRiskUrl(landedUrl, { wasGeminiChatTab: true });
+    if (risk.isRisk && risk.reason) {
+      const snapshot = this.riskBreaker.trip({
+        reason: risk.reason,
+        ...(risk.detail ? { detail: risk.detail } : {}),
+        triggerUrl: landedUrl,
+      });
+      this.navigationThrottle.clearBackgroundQueue(
+        formatRiskGuardError(snapshot),
+      );
+      this.unregisterTab(tabId);
+      throw new Error(formatRiskGuardError(snapshot));
+    }
+    const parsed = parseGeminiUrl(landedUrl);
+    if (parsed.isGemini && isGeminiChatRoute(parsed.route)) {
+      this.riskBreaker.recordHealthyNavigation();
+    }
+    return landedUrl;
+  }
+
   private handleTabUrlObservation(
     tabId: number,
     rawUrl: string,
@@ -2368,11 +2535,34 @@ export class GeminiTabPool {
       reportExisting?: boolean;
       active?: boolean;
       pinned?: boolean;
+      completed?: boolean;
     },
   ): void {
     const parsed = parseGeminiUrl(rawUrl);
+    const wasKnownGeminiTab =
+      this.tabRecords.has(tabId) ||
+      this.tabIdToUrl.has(tabId) ||
+      this.managedTabIds.has(tabId);
+    if (!parsed.isGemini && !wasKnownGeminiTab) {
+      return;
+    }
+
+    const risk = classifyRiskUrl(rawUrl, {
+      wasGeminiChatTab: wasKnownGeminiTab,
+    });
+    if (risk.isRisk && risk.reason) {
+      const snapshot = this.riskBreaker.trip({
+        reason: risk.reason,
+        ...(risk.detail ? { detail: risk.detail } : {}),
+        triggerUrl: rawUrl,
+      });
+      this.navigationThrottle.clearBackgroundQueue(
+        formatRiskGuardError(snapshot),
+      );
+    }
+
     if (!parsed.isGemini) {
-      if (this.tabRecords.has(tabId) || this.tabIdToUrl.has(tabId)) {
+      if (wasKnownGeminiTab) {
         this.unregisterTab(tabId);
         void this.ungroupFromCastorPoolIfNeeded(tabId);
       }
@@ -2397,6 +2587,10 @@ export class GeminiTabPool {
       this.notifyOpenChatsIfChanged();
       this.schedulePersist();
       return;
+    }
+
+    if (options?.completed && !risk.isRisk) {
+      this.riskBreaker.recordHealthyNavigation();
     }
 
     const existing = this.tabRecords.get(tabId);

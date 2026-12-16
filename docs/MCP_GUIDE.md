@@ -347,7 +347,7 @@ pnpm castor:cli reload-ext --delay 200
    - 优先使用 `markdown` 字段；若因页面未渲染复制按钮导致 `markdown` 缺失，回退使用 `preview_text`。
    - 保存 `chat_id`，同一主题的后续追问传入该 `chat_id` 即可保持多轮上下文。
 6. **遇到 `status: "error"` 时**：
-   - 查看 `error` 字段。若是扩展未连接、Gemini 未登录或网络断流，先通过 `pnpm castor:cli status` 或检查浏览器页面恢复后，再决定用 `castor_inspect` 核实状态或重发。
+   - 查看 `error` 字段。若是扩展未连接、Gemini 未登录、网络断流或触发 `riskGuard` 风控熔断（报错含 `Castor risk guard is open/half_open` 与剩余冷却时间），先通过 `pnpm castor:cli status` 核查 `extensionConnected` 与 `riskGuard` 状态或检查浏览器页面，待冷却自愈或手动处理后再决定用 `castor_inspect` 核实或重发。
 
 ---
 
@@ -442,6 +442,19 @@ pnpm castor:cli reload-ext --delay 200
     3. **单会话冷却（60 秒）**：同一 `chatId` 60 秒内最多自动后台打开一次；
     4. **单周期突发上限（最多 2 个）**：单次同步最多打开 2 个未打开会话，按 `isActive` -> 最新 `updatedAtMs` -> 分区最靠前排序。
   - 如需在任意时刻强制读取最新远端内容，Agent 仍可直接传 `force_refresh: true` 调用 `castor_inspect`。
+
+---
+
+### 4.9 后台导航节流与风控熔断（Navigation Throttle & RiskGuard）
+
+为避免跨设备同步与高频 MCP 并发新开标签页触发 Google 限流或地区校验跳转，扩展内置串行导航节流与三态熔断保护：
+
+- **串行导航节流（`navigationThrottle.ts`）**：所有后台同步与 MCP 需新建/重载导航的任务通过单并发队列串行执行，相邻导航间强制加入 `2.5s–4.5s` 随机抖动冷却并支持同 `dedupeKey` 去重合并（高优 MCP 请求优先于后台同步）；**用户人工前台点击侧边栏与已打开标签页切换直接旁路绕过**，不引入任何交互延迟。
+- **风控熔断器与 Fail-Fast（`riskCircuitBreaker.ts`）**：
+  - 监听主世界 `StreamGenerate` / `batchexecute` 的 `HTTP 429` 以及标签页跳转到登录/同意页（`auth_redirect`）、人机验证（`captcha_sorry`）、地区不可用页（`region_unavailable`）或帮助/政策页（`policy_redirect`），立即切入 `open` 熔断（`5m–15m` 指数退避，状态持久化于 `chrome.storage.session` 抵御 Service Worker 休眠）。
+  - 熔断开启期间，后台同步与需要新开/重载导航的 MCP 请求会立即 **fail-fast** 返回明确错误（包含触发 `reason`、状态码/URL 与剩余冷却秒数），不再继续雪崩请求；已打开标签页内输入框上方会显示轻量暂停倒计时横幅，用户前台手动操作不受拦截。
+  - 冷却到期后进入 `half_open` 允许单次高优探测，并在页面收到健康 `200` 流响应或正常 Gemini 导航后自动自愈复位为 `closed`。
+- **可观测性（`castor.status` / `pnpm castor:cli status`）**：Daemon 接收扩展的 `extension_status` 事件并在 `castor.status`（以及 `pnpm castor:cli status` 输出）中直接暴露可选的 `riskGuard` 快照（含 `state`、`reason`、`triggerStatus`、`cooldownUntil`、`remainingMs`、`consecutiveTrips`、`queuedBackgroundTasks`）。
 
 ---
 

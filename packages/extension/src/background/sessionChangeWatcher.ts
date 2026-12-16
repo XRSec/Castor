@@ -8,6 +8,7 @@ export const MANUAL_CLOSE_SUPPRESSION_MS = 5 * 60_000;
 export const INTENTIONAL_CLOSE_SUPPRESSION_MS = 2 * 60_000;
 export const AUTO_OPEN_COOLDOWN_MS = 60_000;
 export const MAX_AUTO_OPEN_PER_CYCLE = 2;
+export const MAX_AUTO_RELOAD_PER_CYCLE = 2;
 
 export interface ChatBaselineEntry {
   lastSeenUpdatedAtMs?: number;
@@ -211,12 +212,13 @@ export class SessionChangeWatcher {
     }
 
     const toOpen = this.selectTopOpenCandidates(openCandidates, now);
+    const limitedReload = toReload.slice(0, MAX_AUTO_RELOAD_PER_CYCLE);
     this.persist(now);
 
     return {
       newlyObserved,
       toOpen,
-      toReload,
+      toReload: limitedReload,
     };
   }
 

@@ -193,11 +193,38 @@ export type SessionObservedPayload = z.infer<
   typeof SessionObservedPayloadSchema
 >;
 
+export const RiskGuardStateSchema = z.enum(["closed", "open", "half_open"]);
+export type RiskGuardState = z.infer<typeof RiskGuardStateSchema>;
+
+export const RiskGuardReasonSchema = z.enum([
+  "http_429",
+  "auth_redirect",
+  "captcha_sorry",
+  "region_unavailable",
+  "policy_redirect",
+]);
+export type RiskGuardReason = z.infer<typeof RiskGuardReasonSchema>;
+
+export const RiskGuardSnapshotSchema = z.object({
+  state: RiskGuardStateSchema,
+  reason: RiskGuardReasonSchema.optional(),
+  detail: z.string().optional(),
+  triggerUrl: z.string().optional(),
+  triggerStatus: z.number().int().optional(),
+  trippedAt: z.number().optional(),
+  cooldownUntil: z.number().optional(),
+  remainingMs: z.number().int().nonnegative().optional(),
+  consecutiveTrips: z.number().int().nonnegative(),
+  queuedBackgroundTasks: z.number().int().nonnegative().optional(),
+});
+export type RiskGuardSnapshot = z.infer<typeof RiskGuardSnapshotSchema>;
+
 export const ExtensionStatusPayloadSchema = z.object({
   connected: z.boolean(),
   clientId: z.string().optional(),
   version: z.string().optional(),
   activeTabCount: z.number().int().nonnegative().optional(),
+  riskGuard: RiskGuardSnapshotSchema.optional(),
 });
 export type ExtensionStatusPayload = z.infer<
   typeof ExtensionStatusPayloadSchema
@@ -400,6 +427,7 @@ export const CastorStatusResultSchema = z.object({
   recentChats: z.array(ChatHistoryEntrySchema).optional(),
   policyVersion: z.number().int(),
   uptimeMs: z.number(),
+  riskGuard: RiskGuardSnapshotSchema.optional(),
 });
 export type CastorStatusResult = z.infer<typeof CastorStatusResultSchema>;
 

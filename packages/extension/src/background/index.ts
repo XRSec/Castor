@@ -20,6 +20,7 @@ import {
   type ExtReleaseTabResult,
   type ExtSendPromptParams,
   type ExtSendPromptResult,
+  type RiskGuardSnapshot,
   type RpcRequest,
   type TurnSnapshot,
 } from "@castor/shared";
@@ -32,6 +33,7 @@ import type {
   ExtractMarkdownContentResponse,
   OpenChatsResponse,
   QueueActionResponse,
+  RiskGuardStateResponse,
   ScrapeChatsContentResponse,
   ScrapeSidebarTopResponse,
   SendPromptContentResponse,
@@ -41,7 +43,15 @@ import { performTrustedClick } from "./debuggerClick.js";
 import { MessageQueueStore, resolveQueueChatKey } from "./messageQueue.js";
 import { QueueDrainCoordinator } from "./queueCoordinator.js";
 import { createExtensionReloadHandler } from "./reloadExtension.js";
-import { SessionChangeWatcher } from "./sessionChangeWatcher.js";
+import {
+  RiskCircuitBreaker,
+  classifyRiskHttpStatus,
+  formatRiskGuardError,
+} from "./riskCircuitBreaker.js";
+import {
+  MAX_AUTO_RELOAD_PER_CYCLE,
+  SessionChangeWatcher,
+} from "./sessionChangeWatcher.js";
 import {
   GeminiTabPool,
   MidTurnRespawnController,
@@ -61,13 +71,16 @@ const sessionChangeWatcher = new SessionChangeWatcher();
 const wsClient = new DaemonWsClient({
   onRpcRequest: handleDaemonRpcRequest,
   onConnected: () => {
-    void tabPool.syncExistingTabs().then(() => {
-      wsClient.sendEvent("extension_status", {
-        connected: true,
-        version: EXTENSION_VERSION,
-        activeTabCount: tabPool.getActiveTabCount(),
-      });
-    });
+    void Promise.all([tabPool.syncExistingTabs(), riskBreaker.init()]).then(
+      () => {
+        wsClient.sendEvent("extension_status", {
+          connected: true,
+          version: EXTENSION_VERSION,
+          activeTabCount: tabPool.getActiveTabCount(),
+          riskGuard: enrichRiskSnapshot(riskBreaker.getSnapshot()),
+        });
+      },
+    );
     void messageQueue
       .syncWithBackend()
       .then((updatedQueues) => {
@@ -206,7 +219,44 @@ const respawnController = new MidTurnRespawnController({
   },
 });
 
+const riskBreaker = new RiskCircuitBreaker({
+  onStateChange: (snapshot) => {
+    handleRiskGuardStateChanged(snapshot);
+  },
+});
+
+function enrichRiskSnapshot(snapshot: RiskGuardSnapshot): RiskGuardSnapshot {
+  return {
+    ...snapshot,
+    queuedBackgroundTasks: tabPool
+      .getNavigationThrottle()
+      .getBackgroundQueueLength(),
+  };
+}
+
+function handleRiskGuardStateChanged(snapshot: RiskGuardSnapshot): void {
+  if (snapshot.state === "open") {
+    tabPool
+      .getNavigationThrottle()
+      .clearBackgroundQueue(formatRiskGuardError(snapshot));
+  }
+  const enriched = enrichRiskSnapshot(snapshot);
+  wsClient.sendEvent("extension_status", {
+    connected: true,
+    version: EXTENSION_VERSION,
+    activeTabCount: tabPool.getActiveTabCount(),
+    riskGuard: enriched,
+  });
+  for (const rec of tabPool.listTabRecords()) {
+    void sendTabMessage(rec.tabId, {
+      type: "castor:riskGuardChanged",
+      snapshot: enriched,
+    }).catch(() => {});
+  }
+}
+
 const tabPool = new GeminiTabPool({
+  riskBreaker,
   hasProtectedQueue: (tabId, chatId) =>
     messageQueue.hasProtectedQueue(tabId, chatId),
   onChatIdAssigned: (payload) => {
@@ -1010,7 +1060,7 @@ async function handleSidebarSnapshot(
   chats: SidebarChatItem[],
   fallbackAccountIndex?: number,
 ): Promise<void> {
-  await sessionChangeWatcher.init();
+  await Promise.all([sessionChangeWatcher.init(), riskBreaker.init()]);
 
   const plan = sessionChangeWatcher.processSnapshot({
     source,
@@ -1036,24 +1086,38 @@ async function handleSidebarSnapshot(
     });
   }
 
-  for (const item of plan.toOpen) {
-    const accountIndex =
-      parseGeminiUrl(item.url).accountIndex ?? fallbackAccountIndex;
-    void tabPool
-      .openBackgroundTabForChat(item.chatId, accountIndex)
-      .then((resolved) => {
-        wsClient.sendEvent("session_observed", {
-          chatId: item.chatId,
-          tabId: resolved.tabId,
-          url: resolved.url || item.url,
-          ...(item.title ? { title: item.title } : {}),
-          reason: "sidebar_discovered",
-        });
-      })
-      .catch(() => {});
+  if (riskBreaker.isBackgroundPaused()) {
+    return;
   }
 
-  for (const item of plan.toReload) {
+  for (const item of plan.toOpen) {
+    if (riskBreaker.isBackgroundPaused()) {
+      break;
+    }
+    const accountIndex =
+      parseGeminiUrl(item.url).accountIndex ?? fallbackAccountIndex;
+    try {
+      const resolved = await tabPool.openBackgroundTabForChat(
+        item.chatId,
+        accountIndex,
+        { priority: "background" },
+      );
+      wsClient.sendEvent("session_observed", {
+        chatId: item.chatId,
+        tabId: resolved.tabId,
+        url: resolved.url || item.url,
+        ...(item.title ? { title: item.title } : {}),
+        reason: "sidebar_discovered",
+      });
+    } catch {
+      // Ignore throttled/risk-blocked background opens.
+    }
+  }
+
+  for (const item of plan.toReload.slice(0, MAX_AUTO_RELOAD_PER_CYCLE)) {
+    if (riskBreaker.isBackgroundPaused()) {
+      break;
+    }
     const openTabId = tabPool.getTabIdForChat(item.chatId);
     if (openTabId === undefined || !tabPool.isTabIdle(openTabId)) {
       continue;
@@ -1071,12 +1135,18 @@ async function handleSidebarSnapshot(
       tabPool.isTabIdle(openTabId) &&
       !messageQueue.hasProtectedQueue(openTabId, item.chatId)
     ) {
-      wsClient.sendEvent("cache_invalidated", {
-        chatId: item.chatId,
-        tabId: openTabId,
-        reason: "sidebar_promoted",
-      });
-      void tabPool.reloadTabAndWaitReady(openTabId).catch(() => {});
+      try {
+        await tabPool.reloadTabAndWaitReady(openTabId, {
+          priority: "background",
+        });
+        wsClient.sendEvent("cache_invalidated", {
+          chatId: item.chatId,
+          tabId: openTabId,
+          reason: "sidebar_promoted",
+        });
+      } catch {
+        // Ignore throttled/risk-blocked background reloads without invalidating cache.
+      }
     }
   }
 }
@@ -1085,6 +1155,10 @@ async function runCrossDeviceSentinel(
   trigger: "alarm" | "focus",
 ): Promise<void> {
   if (sentinelInFlight) {
+    return;
+  }
+  await riskBreaker.init();
+  if (riskBreaker.isBackgroundPaused()) {
     return;
   }
   const now = Date.now();
@@ -1686,6 +1760,42 @@ chrome.runtime.onMessage.addListener(
               queue: { chatKey: "", items: [], paused: false, updatedAt: Date.now() },
               error: err instanceof Error ? err.message : String(err),
             } satisfies QueueActionResponse);
+          });
+        return true;
+      }
+
+      case "castor:riskSignal": {
+        const risk = classifyRiskHttpStatus(message.status);
+        if (risk.isRisk && risk.reason) {
+          void riskBreaker.init().then(() => {
+            riskBreaker.trip({
+              reason: risk.reason!,
+              ...(risk.detail ? { detail: risk.detail } : {}),
+              triggerUrl: message.url,
+              triggerStatus: message.status,
+            });
+          });
+        } else if (message.status >= 200 && message.status < 300) {
+          void riskBreaker.init().then(() => {
+            riskBreaker.recordHealthyNavigation();
+          });
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      case "castor:getRiskGuardState": {
+        void riskBreaker
+          .init()
+          .then(() => {
+            sendResponse({
+              snapshot: enrichRiskSnapshot(riskBreaker.getSnapshot()),
+            } satisfies RiskGuardStateResponse);
+          })
+          .catch(() => {
+            sendResponse({
+              snapshot: { state: "closed", consecutiveTrips: 0 },
+            } satisfies RiskGuardStateResponse);
           });
         return true;
       }
