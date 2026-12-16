@@ -78,7 +78,13 @@ class MockDomElement {
     this.parentElement = null;
   }
 
-  closest(): null {
+  closest(selector: string): MockDomElement | null {
+    const parts = selector.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
+    let cur: MockDomElement | null = this;
+    while (cur) {
+      if (parts.includes(cur.tagName)) return cur;
+      cur = cur.parentElement;
+    }
     return null;
   }
 
@@ -106,9 +112,33 @@ class MockDomElement {
     return true;
   }
 
+  private hasAncestorTag(tag: string): boolean {
+    const upper = tag.toUpperCase();
+    let cur = this.parentElement;
+    while (cur) {
+      if (cur.tagName === upper) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  private hasClass(cls: string): boolean {
+    return (this.attrs.get("class") ?? "").split(/\s+/).includes(cls);
+  }
+
   matches(selector: string): boolean {
+    if (selector === "input-area-v2 uploader-file-preview") {
+      return this.tagName === "UPLOADER-FILE-PREVIEW" && this.hasAncestorTag("input-area-v2");
+    }
     if (selector === "uploader-file-preview") return this.tagName === "UPLOADER-FILE-PREVIEW";
     if (selector === "input-area-v2") return this.tagName === "INPUT-AREA-V2";
+    if (selector === "input-area-v2 .file-preview-container") {
+      return this.hasClass("file-preview-container") && this.hasAncestorTag("input-area-v2");
+    }
+    if (selector === "uploader-file-preview-container .file-preview-container") {
+      return this.hasClass("file-preview-container") && this.hasAncestorTag("uploader-file-preview-container");
+    }
+    if (selector === ".file-preview-container") return this.hasClass("file-preview-container");
     if (selector === 'input[type="file"]') return this.tagName === "INPUT" && this.getAttribute("type") === "file";
     if (selector === "button") return this.tagName === "BUTTON";
     if (selector === '[role="button"]') return this.getAttribute("role") === "button";
@@ -438,6 +468,31 @@ async function runTests(): Promise<void> {
     assertEqual(recaptured.attachments[0]?.name, "spec.pdf", "Preserved seeded filename");
     assertEqual(recaptured.attachments[0]?.mimeType, "application/pdf", "Preserved seeded mimeType");
     stopComposerAttachmentTracker();
+  }
+
+  // 9. Chat history .file-preview-container placeholders (and empty containers) must never count as composer attachments
+  {
+    const { root } = setupHarness();
+    for (let i = 0; i < 12; i += 1) {
+      const uq = new MockDomElement("user-query");
+      const uqc = new MockDomElement("user-query-content");
+      uqc.appendChild(new MockDomElement("div", { class: "file-preview-container" }));
+      uq.appendChild(uqc);
+      root.appendChild(uq);
+    }
+    const inputArea = new MockDomElement("input-area-v2");
+    inputArea.appendChild(new MockDomElement("div", { class: "file-preview-container" }));
+    root.appendChild(inputArea);
+
+    assertEqual(countComposerAttachmentChips(), 0, "History and empty .file-preview-container divs must not count as chips");
+    assertEqual(hasComposerAttachments(), false, "hasComposerAttachments must be false when only history placeholders exist");
+    const capEmpty = await captureComposerAttachments();
+    assertEqual(capEmpty.ok, true, "Capturing text-only composer with 12 history turns must succeed");
+    assertEqual(capEmpty.attachments.length, 0, "No phantom attachments captured from chat history");
+
+    // Adding a real chip inside input-area-v2 is still detected accurately (count = 1)
+    makeGeminiChip(inputArea, { imgSrc: "data:image/png;base64,iVBORw0KGgo=" });
+    assertEqual(countComposerAttachmentChips(), 1, "Single real chip inside input-area-v2 counts as 1");
   }
 
   console.log("[composerAttachments.test] PASS");

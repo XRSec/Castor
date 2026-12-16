@@ -231,12 +231,14 @@ export const PROBE_SELECTORS: Record<ProbeName, readonly string[]> = {
     "input-area-v2 uploader",
   ],
   attachmentChip: [
+    "input-area-v2 uploader-file-preview",
     "uploader-file-preview",
     "file-preview-chip",
     '[data-test-id="file-preview"]',
     '[data-test-id="attachment-chip"]',
-    ".file-preview-container",
-    "input-area-v2 mat-chip-row",
+    "uploader-file-preview-container .file-preview-container",
+    "input-area-v2 .file-preview-container",
+    'input-area-v2 uploader-file-preview-container img[src^="blob:"]',
     'input-area-v2 img[src^="blob:"]',
   ],
   modelSwitcherButton: [
@@ -284,7 +286,29 @@ const REJECT_BUTTON_TEXT_RE =
 
 const GENERIC_APPROVAL_CARD_STRATEGY_RE =
   /action-card|role="dialog"|role="region"|mat-card/;
+const HISTORY_TURN_ANCESTOR_SELECTOR =
+  "user-query, user-query-content, model-response, user-query-file-carousel, user-query-file-preview";
 
+function isValidComposerAttachmentChip(el: Element, strategy: string): boolean {
+  try {
+    if (
+      typeof el.closest === "function" &&
+      el.closest(HISTORY_TURN_ANCESTOR_SELECTOR) !== null
+    ) {
+      return false;
+    }
+  } catch {
+    // Ignore closest() errors in lightweight test mocks.
+  }
+  if (strategy.includes(".file-preview-container")) {
+    const childCount = el.children?.length ?? 0;
+    const text = (el.textContent ?? "").trim();
+    if (childCount === 0 && text.length === 0) {
+      return false;
+    }
+  }
+  return true;
+}
 const GEMINI_HOSTNAME = "gemini.google.com";
 const LINK_DOMAIN_FILTERED_PROBES = new Set<ProbeName>([
   "sidebarChatLinks",
@@ -401,6 +425,11 @@ export function queryAllProbe(
     if (LINK_DOMAIN_FILTERED_PROBES.has(name)) {
       filtered = filtered.filter((el) =>
         el.tagName.toUpperCase() === "A" ? isGeminiAnchor(el) : true,
+      );
+    }
+    if (name === "attachmentChip") {
+      filtered = filtered.filter((el) =>
+        isValidComposerAttachmentChip(el, strategy),
       );
     }
     if (
