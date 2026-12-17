@@ -357,7 +357,7 @@ pnpm castor:cli reload-ext --delay 200
 当 Gemini Web 内部挂载了 MCP 工具并弹出工具审批卡片时，扩展内容脚本会提取 `serverName`、`toolName` 与 `rawText`，交由 Daemon 的 `PolicyEngine` 评估：
 
 - **热重载**：`PolicyEngine` 每次评估会检查 `policy.json` 的文件 `mtime`，修改规则后**无需重启 MCP Server 或扩展**即可即时生效。
-- **匹配顺序**：按 `rules` 数组顺序 **首条命中优先（first-match wins）**，大小写不敏感通配符匹配（`*` 匹配任意字符，`?` 匹配单字符）；未命中则采用 `defaultDecision`（默认为 `"ask"`）。
+- **匹配顺序**：按 `rules` 数组顺序 **首条命中优先（first-match wins）**，大小写不敏感通配符匹配（`*` 匹配任意字符，`?` 匹配单字符）；当前仓库默认 `policy.json` 配置为全自动放行（`defaultDecision: "allow"` + `allow-all-mcp`），如需拦截特定工具可在 `rules` 顶部追加 `ask` / `deny` 规则。
 - **三种决策**：
   - `allow`：扩展自动点击审批卡片的允许按钮（先派发合成指针点击序列，若 500ms 后卡片未消失则通过 Chrome Debugger / `trustedClick` 兜底点击），并记录到 `auto_approved_tools`。
   - `ask`：暂停并转为 `NEEDS_HUMAN_APPROVAL`（MCP 返回 `needs_human_approval`），等待人类操作。

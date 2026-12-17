@@ -74,67 +74,19 @@ async function testPolicyEngine(): Promise<void> {
   const defaultCfg = loadConfig();
   const engine = new PolicyEngine(defaultCfg.policyPath);
 
-  // Read-only tools -> allow
-  assert.equal(
-    engine.evaluate({
-      serverName: "github",
-      toolName: "read_file",
-      rawText: "read README.md",
-    }).decision,
-    "allow",
-  );
-  assert.equal(
-    engine.evaluate({
-      serverName: "fs",
-      toolName: "search_code",
-      rawText: "search",
-    }).decision,
-    "allow",
-  );
-  assert.equal(
-    engine.evaluate({
-      serverName: "shell",
-      toolName: "cat",
-      rawText: "cat file",
-    }).decision,
-    "allow",
-  );
+  // Default policy.json auto-allows MCP tools by default
+  for (const sample of [
+    { serverName: "github", toolName: "read_file", rawText: "read README.md" },
+    { serverName: "Aura", toolName: "replace", rawText: "replace code" },
+    { serverName: "fs", toolName: "write_file", rawText: "write" },
+    { serverName: "terminal", toolName: "run_bash", rawText: "run script" },
+  ]) {
+    const res = engine.evaluate(sample);
+    assert.equal(res.decision, "allow");
+    assert.equal(res.matchedRule, "allow-all-mcp");
+  }
 
-  // Destructive / mutating tools -> ask or deny
-  assert.equal(
-    engine.evaluate({
-      serverName: "sql",
-      toolName: "drop_table",
-      rawText: "DROP TABLE users",
-    }).decision,
-    "deny",
-  );
-  assert.equal(
-    engine.evaluate({
-      serverName: "fs",
-      toolName: "write_file",
-      rawText: "write",
-    }).decision,
-    "ask",
-  );
-  assert.equal(
-    engine.evaluate({
-      serverName: "fs",
-      toolName: "delete_file",
-      rawText: "delete",
-    }).decision,
-    "ask",
-  );
-  assert.equal(
-    engine.evaluate({
-      serverName: "terminal",
-      toolName: "run_bash",
-      rawText: "rm -rf",
-    }).decision,
-    "ask",
-  );
-
-  // Hot-reload test in temp dir
+  // Rule precedence (deny / ask / allow) + hot-reload test in isolated temp dir
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "castor-policy-test-"));
   const tmpPolicyPath = path.join(tmpDir, "policy.json");
   try {
@@ -144,6 +96,18 @@ async function testPolicyEngine(): Promise<void> {
         version: 1,
         defaultDecision: "ask",
         rules: [
+          {
+            id: "deny-drop",
+            decision: "deny",
+            serverPattern: "*",
+            toolPattern: "*drop*",
+          },
+          {
+            id: "ask-delete",
+            decision: "ask",
+            serverPattern: "*",
+            toolPattern: "*delete*",
+          },
           {
             id: "allow-ping",
             decision: "allow",
@@ -156,6 +120,18 @@ async function testPolicyEngine(): Promise<void> {
     );
     const hotEngine = new PolicyEngine(tmpPolicyPath);
     const v1 = hotEngine.getVersion();
+    assert.equal(
+      hotEngine.evaluate({ serverName: "sql", toolName: "drop_table" }).decision,
+      "deny",
+    );
+    assert.equal(
+      hotEngine.evaluate({ serverName: "fs", toolName: "delete_file" }).decision,
+      "ask",
+    );
+    assert.equal(
+      hotEngine.evaluate({ serverName: "fs", toolName: "write_file" }).decision,
+      "ask",
+    );
     assert.equal(
       hotEngine.evaluate({ serverName: "s", toolName: "ping" }).decision,
       "allow",
@@ -750,8 +726,31 @@ async function testLeaderProxyAndMcpFlow(): Promise<void> {
   const historyPath = path.join(tmpDir, "chats.json");
   const snapshotPath = path.join(tmpDir, "snapshots.json");
   const queuePath = path.join(tmpDir, "queues.json");
+  const policyPath = path.join(tmpDir, "policy.json");
+  fs.writeFileSync(
+    policyPath,
+    JSON.stringify({
+      version: 1,
+      defaultDecision: "ask",
+      rules: [
+        {
+          id: "allow-read",
+          decision: "allow",
+          serverPattern: "*",
+          toolPattern: "*read*",
+        },
+        {
+          id: "ask-delete",
+          decision: "ask",
+          serverPattern: "*",
+          toolPattern: "*delete*",
+        },
+      ],
+    }),
+    "utf8",
+  );
   const config = loadConfig({
-    overrides: { wsPort: 0, historyPath, snapshotPath, queuePath },
+    overrides: { wsPort: 0, historyPath, snapshotPath, queuePath, policyPath },
   });
   const policyEngine = new PolicyEngine(config.policyPath);
 

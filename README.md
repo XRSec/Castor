@@ -212,10 +212,10 @@ pnpm castor:cli chat "Hello Gemini" --timeout 90
 
 ### `policy.json` 自动审批与常用诊断命令
 
-仓库根目录 [`policy.json`](policy.json) 控制对 Gemini 内部第三方 MCP 工具审批卡的决策，支持按文件 `mtime` **热重载**（首条命中优先，未命中默认 `"ask"`）：
-- `deny`：高危破坏性操作（如 `*drop*`）。
-- `ask`：写入/修改/执行/删除类操作（如 `*delete*`、`*write*`、`*edit*`、`*exec*`、`*shell*`、`*run*` 等），挂起交由人工确认。
-- `allow`：只读与安全查询工具（如 `*search*`、`*list*`、`*get*`、`*read*`、`*find*`、`*query*`、`*grep*`、`*codemode*` 等），自动点击放行。
+仓库根目录 [`policy.json`](policy.json) 控制对 Gemini 内部第三方 MCP 工具审批卡的决策，支持按文件 `mtime` **热重载**（首条命中优先）。当前默认配置为全放行（`defaultDecision: "allow"` + `allow-all-mcp` 规则），自动点击「允许」；若后续需要对特定高危工具加人工确认或拦截，只需在 `rules` 顶部追加 `"ask"` / `"deny"` 规则即可：
+- `allow`：自动点击审批卡片「允许」按钮并记录至 `auto_approved_tools`。
+- `ask`：挂起为 `NEEDS_HUMAN_APPROVAL` 交由人工在浏览器页面确认。
+- `deny`：不自动点击，同样挂起拦截交由人工处理。
 
 常用 `castor:cli` 诊断命令：
 
@@ -256,7 +256,7 @@ Castor/
 2. **不读取、不落盘 Google 凭据**：Castor 直接复用本地浏览器中已登录的 `https://gemini.google.com/` 会话状态，不采集、不保存也不转发 Google 账号密码、Cookie 或登录 Token。
 3. **`chrome.debugger` 仅作可信点击兜底**：仅当 `policy.json` 判定为 `allow` 且常规 DOM 合成指针事件未消除审批弹窗时，`packages/extension/src/background/debuggerClick.ts`（`performTrustedClick`）才会短暂 attach Debugger 派发一次左键点击，并在 `finally` 中立即 `detach`。
 4. **剪贴板拦截仅用于无损 Markdown 提取**：扩展仅在主动触发回复复制按钮提取结果时短暂拦截剪贴板写入，以回收无损 Markdown（失败时安全回退 `preview_text`），不会在后台监听或收集用户的其他剪贴板内容。
-5. **人机协同底线（`policy.json`）**：默认配置仅自动放行只读类工具，写入、执行与删除类操作均默认挂起交由人工在浏览器页面确认。
+5. **可选策略护栏（`policy.json`）**：默认自动点击「允许」放行 MCP 工具审批卡；如需限制特定高危工具，可在 `policy.json` 的 `rules` 顶部追加 `ask` 或 `deny` 规则（按 `mtime` 热重载生效）。
 
 ---
 

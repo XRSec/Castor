@@ -33,8 +33,25 @@ function run(): void {
   );
   assertEqual(
     zhEval.matchedRule,
-    "allow-codemode",
-    "Chinese codemode card should match allow-codemode rule",
+    "allow-all-mcp",
+    "Chinese codemode card should match allow-all-mcp rule",
+  );
+
+  // 1b. Non-read MCP tools (e.g. Aura:replace) also auto-allow by default
+  const replaceEval = evaluatePolicy(policy, {
+    serverName: "Aura",
+    toolName: "replace",
+    rawText: "Aura\n• 工具: replace",
+  });
+  assertEqual(
+    replaceEval.decision,
+    "allow",
+    "Aura:replace should evaluate to allow against default policy.json",
+  );
+  assertEqual(
+    replaceEval.matchedRule,
+    "allow-all-mcp",
+    "Aura:replace should match allow-all-mcp rule",
   );
 
   // 2. Chinese full-width colon keys
